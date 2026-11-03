@@ -380,6 +380,10 @@ def main() -> None:
             raise
         else:
             agent.save(checkpoint_dir / "model_final.pt")
+            # Isaac Sim 的 close() 可能直接结束进程（退出码 0），来不及由
+            # run_child 写 completed；训练一结束就先落盘，避免正常跑完的 run
+            # 被 supervisor 判成 failed。
+            write_status(log_dir, state="completed", last_training_step=agent.timesteps)
         finally:
             signal.signal(signal.SIGINT, previous_sigint_handler)
     except BaseException as error:

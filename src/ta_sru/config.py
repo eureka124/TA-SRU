@@ -228,7 +228,7 @@ class NetworkConfig:
     # 深度图、机体状态与 TOA 分支投影后相加，直接作为循环网络输入。
     feature_dim: int = 192
     # 限制每次卷积处理的图像数量，独立于 PPO minibatch 的样本数。
-    cnn_chunk_size: int = 512
+    cnn_chunk_size: int = 128
     # 更新时重算 CNN 激活，避免大 minibatch 同时保留所有卷积中间结果。
     cnn_gradient_checkpointing: bool = True
     # Actor 与 Critic 使用的循环单元类型。

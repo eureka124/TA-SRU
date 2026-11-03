@@ -105,7 +105,8 @@ class EnvConfig:
     # 按本回合起点 TOA 归一化后的进度奖励权重。
     toa_progress_weight: float = 5.0
     # 相邻策略步动作变化量惩罚的权重。
-    action_smoothness_weight: float = -0.1
+    # 与 31ace09 之前 0.01 全局缩放后的等效值一致：旧代码是 0.01×(-0.1)。
+    action_smoothness_weight: float = -0.001
     # 接触力归一化惩罚的权重。
     contact_force_weight: float = -1.0
     # 到达目标时一次性奖励的权重。

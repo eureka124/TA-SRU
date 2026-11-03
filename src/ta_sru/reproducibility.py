@@ -25,6 +25,8 @@ def seed_torch(seed: int) -> None:
     torch.cuda.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
     torch.backends.cudnn.benchmark = False
-    torch.backends.cudnn.deterministic = True
-    # 没有确定性实现的算子直接报错，避免静默产生不同训练轨迹。
-    torch.use_deterministic_algorithms(True)
+    # 关闭确定性计算：nn.AdaptiveAvgPool2d 的反向 CUDA kernel 没有确定性实现，
+    # 开启后 PPO 第一次 backward 就会报 RuntimeError 并退出。种子仍然固定，
+    # 只是不再保证逐位可复现（同 seed 的两次运行可能有细微差异）。
+    torch.backends.cudnn.deterministic = False
+    torch.use_deterministic_algorithms(False)

@@ -88,7 +88,7 @@ class ImageEncoderMemoryTests(unittest.TestCase):
 
     def test_existing_tutorial_checkpoint_uses_memory_defaults(self) -> None:
         restored = NetworkConfig.from_checkpoint({"architecture": "tutorial_cnn_v1"})
-        self.assertEqual(restored.cnn_chunk_size, 128)
+        self.assertEqual(restored.cnn_chunk_size, NetworkConfig().cnn_chunk_size)
         self.assertTrue(restored.cnn_gradient_checkpointing)
 
 

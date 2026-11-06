@@ -50,6 +50,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--network-device", default=None, help="默认与 Isaac 仿真设备相同"
     )
+    parser.add_argument("--actuator-lag-min", type=float, default=None,
+                        help="执行器一阶滞后下限（秒），只对新训练有效")
+    parser.add_argument("--actuator-lag-max", type=float, default=None,
+                        help="执行器一阶滞后上限（秒）")
+    parser.add_argument("--actuator-gain-min", type=float, default=None,
+                        help="执行器推力增益下限")
+    parser.add_argument("--actuator-gain-max", type=float, default=None,
+                        help="执行器推力增益上限")
     parser.add_argument("--log-dir", default="runs", help="训练日志根目录")
     parser.add_argument(
         "--run-name", default=None, help="可选实验名，算法或循环单元名称会自动作为后缀"
@@ -114,7 +122,38 @@ def parse_args() -> argparse.Namespace:
         "obstacle-min-separation",
     ):
         parser.add_argument(f"--{option}", type=float, default=None)
+    parser.add_argument(
+        "--u-shape-yaw-jitter",
+        dest="u_shape_yaw_jitter_deg",
+        type=float,
+        default=None,
+        help="每个 U 形障碍的随机旋转幅度（度，± 均匀分布）；0 表示保持对齐",
+    )
     parser.add_argument("--toa-cache-dir", default=None)
+    parser.add_argument(
+        "--toa-progress-weight",
+        type=float,
+        default=None,
+        help="TOA 进度奖励权重；设 0 关闭稠密进度项（消融用），默认沿用配置",
+    )
+    parser.add_argument(
+        "--goal-reached-weight",
+        type=float,
+        default=None,
+        help="到达目标的稀疏奖励权重；默认沿用配置",
+    )
+    parser.add_argument(
+        "--action-smoothness-weight",
+        type=float,
+        default=None,
+        help="动作平滑惩罚权重；默认沿用配置",
+    )
+    parser.add_argument(
+        "--contact-force-weight",
+        type=float,
+        default=None,
+        help="接触力惩罚权重；默认沿用配置",
+    )
     parser.add_argument(
         "--toa-normalization-max",
         type=float,
@@ -291,6 +330,7 @@ def main() -> None:
             "u_shape_arm_length",
             "u_shape_arm_thickness",
             "u_shape_opening",
+            "u_shape_yaw_jitter_deg",
             "obstacle_min_separation",
             "toa_resolution",
             "episode_seconds",
@@ -299,6 +339,10 @@ def main() -> None:
             "min_start_goal_distance",
             "toa_cache_dir",
             "toa_normalization_max",
+            "actuator_lag_min",
+            "actuator_lag_max",
+            "actuator_gain_min",
+            "actuator_gain_max",
         )
         overrides = {field: getattr(args, field) for field in fields}
         overrides.update(
@@ -307,6 +351,15 @@ def main() -> None:
             debug_output_dir=str(log_dir / "debug") if args.debug else None,
         )
         task_config = training_env_config(saved["env"] if saved else None, overrides)
+        if args.toa_progress_weight is not None:
+            # 消融开关：0 表示只保留稀疏到达奖励，不再使用 TOA 稠密进度项。
+            task_config.toa_progress_weight = float(args.toa_progress_weight)
+        if args.goal_reached_weight is not None:
+            task_config.goal_reached_weight = float(args.goal_reached_weight)
+        if args.contact_force_weight is not None:
+            task_config.contact_force_weight = float(args.contact_force_weight)
+        if args.action_smoothness_weight is not None:
+            task_config.action_smoothness_weight = float(args.action_smoothness_weight)
         checkpoint_dir = (
             log_dir / "checkpoints"
             if args.checkpoint_dir is None

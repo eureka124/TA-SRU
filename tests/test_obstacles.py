@@ -1,5 +1,6 @@
 """随机障碍场地的摆放间距、连通性、网格与场景版本验证。"""
 
+import math
 import unittest
 from dataclasses import asdict, replace
 
@@ -55,10 +56,16 @@ class ObstacleFieldTests(unittest.TestCase):
             self.assertEqual(cylinder.radius, config.cylinder_radius)
             self.assertEqual((cylinder.z0, cylinder.z1), (0.0, config.arena_height))
         expected = u_shape_solids(config, 0.0, 0.0, 0.0)
-        direction = np.array((np.cos(maze.opening_yaw), np.sin(maze.opening_yaw)))
-        lateral = np.array((-direction[1], direction[0]))
+        jitter = math.radians(config.u_shape_yaw_jitter_deg)
         for group in u_shapes:
             back, upper, lower = group
+            # 每个 U 形可以相对地图开口方向随机旋转，但几何结构必须保持。
+            self.assertEqual(upper.yaw, back.yaw)
+            self.assertEqual(lower.yaw, back.yaw)
+            delta = (back.yaw - maze.opening_yaw + math.pi) % (2 * math.pi) - math.pi
+            self.assertLessEqual(abs(delta), jitter + 1e-9)
+            direction = np.array((np.cos(back.yaw), np.sin(back.yaw)))
+            lateral = np.array((-direction[1], direction[0]))
             self.assertGreater(np.array((upper.x - back.x, upper.y - back.y)) @ direction, 0)
             self.assertGreater(np.array((lower.x - back.x, lower.y - back.y)) @ direction, 0)
             self.assertAlmostEqual(
@@ -67,7 +74,6 @@ class ObstacleFieldTests(unittest.TestCase):
                 config.u_shape_opening,
             )
             for solid, reference in zip(group, expected):
-                self.assertEqual(solid.yaw, maze.opening_yaw)
                 self.assertEqual(
                     (solid.size_x, solid.size_y, solid.z1),
                     (reference.size_x, reference.size_y, reference.z1),
@@ -194,7 +200,10 @@ class ObstacleFieldTests(unittest.TestCase):
         for maze in maps:
             for group in maze.obstacles:
                 if len(group) == 3:
-                    self.assertTrue(all(solid.yaw == maze.opening_yaw for solid in group))
+                    jitter = math.radians(config.u_shape_yaw_jitter_deg)
+                    for solid in group:
+                        delta = (solid.yaw - maze.opening_yaw + math.pi) % (2 * math.pi) - math.pi
+                        self.assertLessEqual(abs(delta), jitter + 1e-9)
 
     def test_starts_face_openings_and_goals_are_on_opposite_side(self):
         config = self.config(train_map_count=4, eval_map_count=2)

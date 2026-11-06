@@ -13,8 +13,8 @@ from ta_sru.envs.primitives import Box, Solid, solid_record
 
 GENERATOR_VERSION = "dfs-walls-v1"
 SCENE_VERSION = "dfs-point-toa-start-normalized-v1"
-OBSTACLE_GENERATOR_VERSION = "obstacle-field-bridson-random-aligned-u-v3"
-OBSTACLE_SCENE_VERSION = "obstacle-field-opposite-sides-point-toa-v3"
+OBSTACLE_GENERATOR_VERSION = "obstacle-field-bridson-random-yaw-jitter-u-v4"
+OBSTACLE_SCENE_VERSION = "obstacle-field-opposite-sides-point-toa-v4"
 
 SCENE_VERSIONS = {"dfs": SCENE_VERSION, "obstacles": OBSTACLE_SCENE_VERSION}
 GENERATOR_VERSIONS = {"dfs": GENERATOR_VERSION, "obstacles": OBSTACLE_GENERATOR_VERSION}

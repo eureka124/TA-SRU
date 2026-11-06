@@ -34,6 +34,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--maze-cell-size", type=float, default=None)
     parser.add_argument("--arena-size", type=float, default=None)
     parser.add_argument("--obstacle-min-separation", type=float, default=None)
+    parser.add_argument("--u-shape-count", type=int, default=None)
+    parser.add_argument("--u-shape-opening", type=float, default=None)
+    parser.add_argument("--u-shape-yaw-jitter", type=float, default=None,
+                        help="每个 U 形障碍的随机旋转幅度（度）")
     args = parser.parse_args()
     if args.maps <= 0 or args.pixels <= 0 or args.episodes < 0:
         parser.error("--maps 与 --pixels 必须为正数，--episodes 不能为负数")
@@ -57,6 +61,12 @@ def build_config(args: argparse.Namespace) -> EnvConfig:
         values["maze_cell_size"] = args.maze_cell_size
     if args.arena_size is not None:
         values["arena_size"] = args.arena_size
+    if args.u_shape_count is not None:
+        values["u_shape_count"] = args.u_shape_count
+    if args.u_shape_opening is not None:
+        values["u_shape_opening"] = args.u_shape_opening
+    if args.u_shape_yaw_jitter is not None:
+        values["u_shape_yaw_jitter_deg"] = args.u_shape_yaw_jitter
     if args.obstacle_min_separation is not None:
         values["obstacle_min_separation"] = args.obstacle_min_separation
     return EnvConfig(**values)

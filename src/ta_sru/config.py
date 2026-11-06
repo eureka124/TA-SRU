@@ -57,6 +57,8 @@ class EnvConfig:
     u_shape_arm_length: float = 1.5
     u_shape_arm_thickness: float = 0.3
     u_shape_opening: float = 2.4
+    # 每个 U 形障碍相对地图开口方向的随机旋转幅度（度，均匀分布 ±该值）。
+    u_shape_yaw_jitter_deg: float = 20.0
     # 障碍物之间、障碍物与围墙之间的最小表面间距，单位为米。
     obstacle_min_separation: float = 1.2
     arena_height: float = 4.0
@@ -99,6 +101,14 @@ class EnvConfig:
     # 动作三个分量的上界，依次为前向速度、侧向速度和偏航角速度。
     action_high: tuple[float, float, float] = (2.0, 0.5, 1.0471975511965976)
 
+    # 执行器一阶滞后与增益误差（sim-to-sim 域随机化）：
+    # 每回合采样 tau ~ U[lag_min, lag_max]，推力/力矩按 dt/(tau+dt) 一阶跟随；
+    # 增益 k ~ U[gain_min, gain_max] 乘在期望 wrench 上。默认关闭。
+    actuator_lag_min: float = 0.0
+    actuator_lag_max: float = 0.0
+    actuator_gain_min: float = 1.0
+    actuator_gain_max: float = 1.0
+
     # 奖励系数按每个策略步计算，各项加权后直接加总，不再统一缩放。
     # 朝目标方向速度奖励的权重。
     goal_velocity_weight: float = 0.0
@@ -106,7 +116,7 @@ class EnvConfig:
     toa_progress_weight: float = 5.0
     # 相邻策略步动作变化量惩罚的权重。
     # 与 31ace09 之前 0.01 全局缩放后的等效值一致：旧代码是 0.01×(-0.1)。
-    action_smoothness_weight: float = -0.001
+    action_smoothness_weight: float = -0.01
     # 接触力归一化惩罚的权重。
     contact_force_weight: float = -1.0
     # 到达目标时一次性奖励的权重。
@@ -175,20 +185,15 @@ class EnvConfig:
             value = getattr(self, name)
             if not isfinite(value) or value <= 0:
                 raise ValueError(f"{name} 必须为有限正数")
-        if (
-            not 0.0
-            < self.depth_min_distance
-            < self.depth_max_distance
-            < self.depth_invalid_distance
-        ):
-            raise ValueError(
-                "深度量程必须满足 0 < depth_min_distance < depth_max_distance < depth_invalid_distance"
-            )
+        if not 0.0 < self.depth_min_distance < self.depth_max_distance < self.depth_invalid_distance:
+            raise ValueError("深度量程必须满足 0 < depth_min_distance < depth_max_distance < depth_invalid_distance")
         for name in ("safety_margin", "spawn_margin", "obstacle_min_separation"):
             if not isfinite(getattr(self, name)) or getattr(self, name) < 0:
                 raise ValueError(f"{name} 必须为有限非负数")
         if self.scene_type not in SCENE_TYPES:
             raise ValueError(f"场景类型必须是以下值之一：{', '.join(SCENE_TYPES)}")
+        if self.u_shape_yaw_jitter_deg < 0.0:
+            raise ValueError("u_shape_yaw_jitter_deg 不能为负")
         if self.cylinder_count < 0 or self.u_shape_count < 0:
             raise ValueError("障碍物数量不能为负数")
         if self.maze_size < 5 or self.maze_size % 2 == 0:
@@ -199,23 +204,20 @@ class EnvConfig:
             raise ValueError("seed 必须位于 [0, 4294967295]")
         if not 0 <= self.maze_wall_removal_probability <= 1:
             raise ValueError("拆墙概率必须位于 [0, 1]")
-        if self.cell_size <= 2 * (
-            self.drone_radius + self.safety_margin + self.spawn_margin
-        ):
+        if self.cell_size <= 2 * (self.drone_radius + self.safety_margin + self.spawn_margin):
             raise ValueError("场景栅格宽度不足以容纳无人机及出生余量")
-        if (
-            self.map_split not in ("train", "eval")
-            or self.evaluation_episodes_per_map < 0
-        ):
+        if self.map_split not in ("train", "eval") or self.evaluation_episodes_per_map < 0:
             raise ValueError("地图池或评估配额不合法")
         if self.toa_crop_size != 16:
             raise ValueError("Critic TOA 输入必须保持 16×16")
         if self.toa_safe_distance <= 0.0 or not 0.0 < self.toa_slow_speed <= 1.0:
             raise ValueError("TOA 安全距离必须为正，慢速比例必须位于 (0, 1]")
-        if self.toa_normalization_max is not None and not (
-            0.0 < self.toa_normalization_max < float("inf")
-        ):
+        if self.toa_normalization_max is not None and not (0.0 < self.toa_normalization_max < float("inf")):
             raise ValueError("toa_normalization_max 必须为有限正数或 None")
+        if not 0.0 <= self.actuator_lag_min <= self.actuator_lag_max:
+            raise ValueError("actuator_lag 必须满足 0 <= min <= max")
+        if not 0.0 < self.actuator_gain_min <= self.actuator_gain_max:
+            raise ValueError("actuator_gain 必须满足 0 < min <= max")
         if any(low >= high for low, high in zip(self.action_low, self.action_high)):
             raise ValueError("每个动作下界都必须小于上界")
 
@@ -314,9 +316,7 @@ class PPOConfig:
             raise ValueError("schedule 必须是 adaptive 或 fixed")
         if not isfinite(self.learning_rate) or self.learning_rate <= 0:
             raise ValueError("learning_rate 必须为有限正数")
-        if self.target_kl is not None and (
-            not isfinite(self.target_kl) or self.target_kl <= 0
-        ):
+        if self.target_kl is not None and (not isfinite(self.target_kl) or self.target_kl <= 0):
             raise ValueError("target_kl 必须为有限正数或 None")
         if self.rollout_steps <= 0 or self.batch_size <= 0:
             raise ValueError("rollout_steps 和 batch_size 必须为正数")
@@ -366,7 +366,5 @@ class TrainConfig:
         if self.algorithm not in ("ppo", "recurrent_ppo"):
             raise ValueError("algorithm 必须是 ppo 或 recurrent_ppo")
         if (self.algorithm == "ppo") != (self.network.recurrent_type == "none"):
-            raise ValueError(
-                "普通 PPO 必须使用 recurrent_type=none，循环 PPO 必须指定循环单元"
-            )
+            raise ValueError("普通 PPO 必须使用 recurrent_type=none，循环 PPO 必须指定循环单元")
         self.ppo.validate(self.env.num_envs)

@@ -91,12 +91,15 @@ def _sample_u_shape(
     limit = inner - separation - reach
     if limit <= 0.0:
         return None
+    jitter = math.radians(config.u_shape_yaw_jitter_deg)
     for _ in range(PLACEMENT_ATTEMPTS):
+        # 每个 U 形在地图开口方向附近随机旋转，打破整齐排列、增加穿行难度。
+        yaw = opening_yaw + (rng.uniform(-jitter, jitter) if jitter > 0.0 else 0.0)
         group = u_shape_solids(
             config,
             rng.uniform(-limit, limit),
             rng.uniform(-limit, limit),
-            opening_yaw,
+            yaw,
         )
         if _keeps_distance(group, blocking, separation):
             return group

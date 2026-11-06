@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import os
 
 import gymnasium as gym
 import isaaclab.sim as sim_utils
@@ -243,6 +244,15 @@ class NavigationEnv(DirectRLEnv):
 
         self.parameters = HummingbirdParameters()
         self.controller = LeePositionController(self.parameters).to(self.device)
+        # 执行器滞后/增益随机化：默认参数下等价于直接施加期望 wrench。
+        self._actuator_enabled = bool(
+            self.task.actuator_lag_max > 0.0
+            or self.task.actuator_gain_min != 1.0
+            or self.task.actuator_gain_max != 1.0
+        )
+        self._actuator_tau = torch.zeros(self.num_envs, device=self.device)
+        self._actuator_gain = torch.ones(self.num_envs, device=self.device)
+        self._applied_wrench = torch.zeros((self.num_envs, 4), device=self.device)
         self.base_link_ids, body_names = self.robot.find_bodies("base_link")
         if len(self.base_link_ids) != 1:
             raise RuntimeError(f"需要唯一的 base_link，实际找到 {body_names}")
@@ -431,6 +441,15 @@ class NavigationEnv(DirectRLEnv):
             self.yaw_setpoints,
             self.physics_dt,
         )
+        if self._actuator_enabled:
+            # 一阶滞后：alpha = dt / (tau + dt)，增益误差乘在期望 wrench 上。
+            target = wrench * self._actuator_gain[:, None]
+            alpha = self.physics_dt / (
+                self._actuator_tau[:, None] + self.physics_dt
+            )
+            self._applied_wrench += alpha * (target - self._applied_wrench)
+            self._applied_wrench[:, 0].clamp_(min=0.0)
+            wrench = self._applied_wrench
         forces = torch.zeros((self.num_envs, 1, 3), device=self.device)
         forces[:, 0, 2] = wrench[:, 0]
         set_body_wrench(
@@ -462,6 +481,15 @@ class NavigationEnv(DirectRLEnv):
         return values
 
     def _critic_toa_observation(self) -> torch.Tensor:
+        if os.environ.get("TA_SRU_SYMMETRIC_CRITIC") == "1":
+            # 消融实验：对称 Actor-Critic，评论家不再看到特权 TOA 图。
+            return torch.zeros(
+                self.num_envs,
+                1,
+                self.task.toa_crop_size,
+                self.task.toa_crop_size,
+                device=self.device,
+            )
         local_position = self.robot.data.root_pos_w[:, :2] - self.map_origins[:, :2]
         yaw = yaw_from_quaternion(self.robot.data.root_quat_w)
         body_x = self.toa_crop_body[:, 0].unsqueeze(0)
@@ -621,6 +649,16 @@ class NavigationEnv(DirectRLEnv):
         self.previous_actions[env_ids] = 0.0
         if self.task.debug:
             self._trajectory_counts[env_ids] = 0
+        # 每回合同一批机体参数一致，回合之间重新采样。
+        count = len(env_ids)
+        self._actuator_tau[env_ids] = torch.rand(count, device=self.device) * (
+            self.task.actuator_lag_max - self.task.actuator_lag_min
+        ) + self.task.actuator_lag_min
+        self._actuator_gain[env_ids] = torch.rand(count, device=self.device) * (
+            self.task.actuator_gain_max - self.task.actuator_gain_min
+        ) + self.task.actuator_gain_min
+        self._applied_wrench[env_ids] = 0.0
+        self._applied_wrench[env_ids, 0] = self.parameters.mass * 9.81
         if len(env_ids) == 0:
             return
         samples, active = [], []

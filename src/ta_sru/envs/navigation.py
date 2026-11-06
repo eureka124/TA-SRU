@@ -442,14 +442,19 @@ class NavigationEnv(DirectRLEnv):
             self.physics_dt,
         )
         if self._actuator_enabled:
-            # 一阶滞后：alpha = dt / (tau + dt)，增益误差乘在期望 wrench 上。
-            target = wrench * self._actuator_gain[:, None]
+            # 只对总推力做一阶滞后/增益误差：力矩必须保持即时，
+            # 否则姿态/角速率环会被滞后拖到发散（实测 1.9 步/回合）。
+            target = wrench[:, 0] * self._actuator_gain
             alpha = self.physics_dt / (
-                self._actuator_tau[:, None] + self.physics_dt
+                self._actuator_tau + self.physics_dt
             )
-            self._applied_wrench += alpha * (target - self._applied_wrench)
+            self._applied_wrench[:, 0] += alpha * (
+                target - self._applied_wrench[:, 0]
+            )
             self._applied_wrench[:, 0].clamp_(min=0.0)
-            wrench = self._applied_wrench
+            wrench = torch.cat(
+                (self._applied_wrench[:, :1], wrench[:, 1:]), dim=1
+            )
         forces = torch.zeros((self.num_envs, 1, 3), device=self.device)
         forces[:, 0, 2] = wrench[:, 0]
         set_body_wrench(

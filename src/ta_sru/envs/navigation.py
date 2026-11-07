@@ -243,7 +243,15 @@ class NavigationEnv(DirectRLEnv):
         super().__init__(cfg, render_mode=render_mode)
 
         self.parameters = HummingbirdParameters()
-        self.controller = LeePositionController(self.parameters).to(self.device)
+        if self.task.controller_type == "px4":
+            from ta_sru.models.px4_controller import Px4WrenchController
+
+            self.controller = Px4WrenchController(
+                self.parameters, self.num_envs, self.device
+            )
+            self.controller.set_dt(self.task.physics_dt)
+        else:
+            self.controller = LeePositionController(self.parameters).to(self.device)
         # 执行器滞后/增益随机化：默认参数下等价于直接施加期望 wrench。
         self._actuator_enabled = bool(
             self.task.actuator_lag_max > 0.0
@@ -459,8 +467,8 @@ class NavigationEnv(DirectRLEnv):
         forces[:, 0, 2] = wrench[:, 0]
         set_body_wrench(
             self.robot,
-            forces,
-            wrench[:, 1:4].unsqueeze(1),
+            forces.contiguous(),
+            wrench[:, 1:4].contiguous().unsqueeze(1),
             body_ids=self.base_link_ids,
         )
 

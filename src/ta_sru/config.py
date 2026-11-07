@@ -104,6 +104,8 @@ class EnvConfig:
     # 执行器一阶滞后与增益误差（sim-to-sim 域随机化）：
     # 每回合采样 tau ~ U[lag_min, lag_max]，推力/力矩按 dt/(tau+dt) 一阶跟随；
     # 增益 k ~ U[gain_min, gain_max] 乘在期望 wrench 上。默认关闭。
+    # 低层控制器：lee = 本地 Lee 控制器；px4 = rlPx4Controller 的 PX4 串级。
+    controller_type: str = "lee"
     actuator_lag_min: float = 0.0
     actuator_lag_max: float = 0.0
     actuator_gain_min: float = 1.0
@@ -214,6 +216,8 @@ class EnvConfig:
             raise ValueError("TOA 安全距离必须为正，慢速比例必须位于 (0, 1]")
         if self.toa_normalization_max is not None and not (0.0 < self.toa_normalization_max < float("inf")):
             raise ValueError("toa_normalization_max 必须为有限正数或 None")
+        if self.controller_type not in ("lee", "px4"):
+            raise ValueError("controller_type 只能是 lee 或 px4")
         if not 0.0 <= self.actuator_lag_min <= self.actuator_lag_max:
             raise ValueError("actuator_lag 必须满足 0 <= min <= max")
         if not 0.0 < self.actuator_gain_min <= self.actuator_gain_max:

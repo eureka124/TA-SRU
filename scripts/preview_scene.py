@@ -34,6 +34,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--maze-cell-size", type=float, default=None)
     parser.add_argument("--arena-size", type=float, default=None)
     parser.add_argument("--obstacle-min-separation", type=float, default=None)
+    parser.add_argument("--cylinder-count", type=int, default=None)
+    parser.add_argument("--cylinder-radius", type=float, default=None)
+    parser.add_argument("--u-shape-arm-length", type=float, default=None)
+    parser.add_argument("--u-shape-arm-thickness", type=float, default=None)
     parser.add_argument("--u-shape-count", type=int, default=None)
     parser.add_argument("--u-shape-opening", type=float, default=None)
     parser.add_argument("--u-shape-yaw-jitter", type=float, default=None,
@@ -69,6 +73,14 @@ def build_config(args: argparse.Namespace) -> EnvConfig:
         values["u_shape_yaw_jitter_deg"] = args.u_shape_yaw_jitter
     if args.obstacle_min_separation is not None:
         values["obstacle_min_separation"] = args.obstacle_min_separation
+    if args.cylinder_count is not None:
+        values["cylinder_count"] = args.cylinder_count
+    if args.cylinder_radius is not None:
+        values["cylinder_radius"] = args.cylinder_radius
+    if args.u_shape_arm_length is not None:
+        values["u_shape_arm_length"] = args.u_shape_arm_length
+    if args.u_shape_arm_thickness is not None:
+        values["u_shape_arm_thickness"] = args.u_shape_arm_thickness
     return EnvConfig(**values)
 
 

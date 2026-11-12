@@ -36,8 +36,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--network-device", default=None)
     parser.add_argument(
         "--debug",
-        action="store_true",
-        help="显示导航标记，保存 TOA 图、原始深度视频和动作/状态/俯视轨迹 HTML 回放",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="显示导航标记并保存 TOA 图、原始深度视频和 HTML 回放（默认开启，--no-debug 关闭）",
     )
     AppLauncher.add_app_launcher_args(parser)
     args = parser.parse_args()

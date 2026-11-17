@@ -50,6 +50,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--network-device", default=None, help="默认与 Isaac 仿真设备相同"
     )
+    parser.add_argument("--goal-velocity-weight", type=float, default=None,
+                        help="朝目标方向速度奖励的权重（v·cosθ）")
     parser.add_argument("--controller-type", choices=("lee", "px4"), default=None,
                         help="低层控制器：lee 或 rlPx4Controller 的 px4 串级")
     parser.add_argument("--actuator-lag-min", type=float, default=None,
@@ -342,6 +344,7 @@ def main() -> None:
             "toa_cache_dir",
             "toa_normalization_max",
             "controller_type",
+            "goal_velocity_weight",
             "actuator_lag_min",
             "actuator_lag_max",
             "actuator_gain_min",

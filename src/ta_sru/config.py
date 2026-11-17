@@ -97,9 +97,9 @@ class EnvConfig:
     toa_normalization_max: float | None = None
 
     # 动作三个分量的下界，依次为前向速度、侧向速度和偏航角速度。
-    action_low: tuple[float, float, float] = (-0.1, -0.5, -1.0471975511965976)
+    action_low: tuple[float, float, float] = (-0.5, -2.5, -1.0471975511965976)
     # 动作三个分量的上界，依次为前向速度、侧向速度和偏航角速度。
-    action_high: tuple[float, float, float] = (2.0, 0.5, 1.0471975511965976)
+    action_high: tuple[float, float, float] = (10.0, 2.5, 1.0471975511965976)
 
     # 执行器一阶滞后与增益误差（sim-to-sim 域随机化）：
     # 每回合采样 tau ~ U[lag_min, lag_max]，推力/力矩按 dt/(tau+dt) 一阶跟随；

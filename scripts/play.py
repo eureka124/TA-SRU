@@ -146,6 +146,7 @@ def main() -> int:
                 "episode",
                 "outcome",
                 "steps",
+                "path_length",
                 "return",
             ),
         )
@@ -226,7 +227,9 @@ def main() -> int:
                 info = infos[env_id]
                 maze = env.env.map_names[info["map_id"]]
                 outcome = (
-                    stats.record(maze, info) if info["evaluation_active"] else None
+                    stats.record(maze, info, info.get("path_length"))
+                    if info["evaluation_active"]
+                    else None
                 )
                 if outcome is not None:
                     episode_writer.writerow(
@@ -242,6 +245,7 @@ def main() -> int:
                             "episode": info["episode_id"],
                             "outcome": outcome,
                             "steps": int(episode_lengths[env_id]),
+                            "path_length": float(info.get("path_length", float("nan"))),
                             "return": float(episode_returns[env_id]),
                         }
                     )

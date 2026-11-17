@@ -113,13 +113,22 @@ class EvaluationStats:
         self.counts = {
             name: {"success": 0, "collision": 0, "timeout": 0} for name in map_names
         }
+        # 路径长度：全部回合与仅成功回合各统计一份。
+        self.path_lengths: dict[str, list[float]] = {name: [] for name in map_names}
+        self.success_path_lengths: dict[str, list[float]] = {
+            name: [] for name in map_names
+        }
 
-    def record(self, maze: str, info: dict) -> str | None:
+    def record(self, maze: str, info: dict, path_length: float | None = None) -> str | None:
         counts = self.counts[maze]
         if sum(counts.values()) >= self.target:
             return None
         outcome = evaluation_outcome(info)
         counts[outcome] += 1
+        if path_length is not None and path_length == path_length:  # 排除 NaN
+            self.path_lengths[maze].append(float(path_length))
+            if outcome == "success":
+                self.success_path_lengths[maze].append(float(path_length))
         return outcome
 
     @property
@@ -144,11 +153,33 @@ class EvaluationStats:
             key: sum(counts[key] for counts in self.counts.values())
             for key in ("success", "collision", "timeout")
         }
+        def path_stats(maze: str | None) -> dict:
+            values = (
+                [v for item in self.path_lengths.values() for v in item]
+                if maze is None
+                else self.path_lengths[maze]
+            )
+            success_values = (
+                [v for item in self.success_path_lengths.values() for v in item]
+                if maze is None
+                else self.success_path_lengths[maze]
+            )
+            return {
+                "path_length_mean": sum(values) / len(values) if values else None,
+                "path_length_success_mean": (
+                    sum(success_values) / len(success_values) if success_values else None
+                ),
+            }
+
+        maps = {
+            maze: {**rates(counts), **path_stats(maze)}
+            for maze, counts in self.counts.items()
+        }
         return {
             "episodes_per_map": self.target,
             "complete": self.complete,
-            "maps": {maze: rates(counts) for maze, counts in self.counts.items()},
-            "overall": rates(total),
+            "maps": maps,
+            "overall": {**rates(total), **path_stats(None)},
         }
 
 

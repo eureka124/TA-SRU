@@ -267,6 +267,12 @@ class NavigationEnv(DirectRLEnv):
 
         self.actions = torch.zeros((self.num_envs, 3), device=self.device)
         self.previous_actions = torch.zeros_like(self.actions)
+        # 评估统计：按策略步累计的回合路径长度（米）。训练时不使用。
+        self.path_lengths = torch.zeros(self.num_envs, device=self.device)
+        self.last_positions = torch.zeros((self.num_envs, 2), device=self.device)
+        self.path_length_started = torch.zeros(
+            self.num_envs, dtype=torch.bool, device=self.device
+        )
         self.goal_positions = torch.zeros((self.num_envs, 3), device=self.device)
         self.position_setpoints = torch.zeros_like(self.goal_positions)
         self.yaw_setpoints = torch.zeros((self.num_envs, 1), device=self.device)
@@ -597,6 +603,7 @@ class NavigationEnv(DirectRLEnv):
             "evaluation_active": self.evaluation_active.clone(),
             "episode_start_toa": self.episode_start_toa.clone(),
             "start_xy": self.start_positions.clone(),
+            "path_length": self.path_lengths.clone(),
             "episode_id": torch.as_tensor(
                 self.episode_counts.copy(), device=self.device
             ),
@@ -615,6 +622,14 @@ class NavigationEnv(DirectRLEnv):
 
     def _get_rewards(self) -> torch.Tensor:
         """计算按起点 TOA 归一化的逐策略步奖励。"""
+
+        current_xy = self.robot.data.root_pos_w[:, :2]
+        travelled = torch.linalg.vector_norm(current_xy - self.last_positions, dim=-1)
+        self.path_lengths += torch.where(
+            self.path_length_started, travelled, torch.zeros_like(travelled)
+        )
+        self.last_positions.copy_(current_xy)
+        self.path_length_started.fill_(True)
 
         goal_delta = self.goal_positions[:, :2] - self.robot.data.root_pos_w[:, :2]
         goal_direction = goal_delta / (
@@ -660,6 +675,10 @@ class NavigationEnv(DirectRLEnv):
         # 动作观测和平滑惩罚的缓存只属于当前回合。
         self.actions[env_ids] = 0.0
         self.previous_actions[env_ids] = 0.0
+        # 路径长度按回合清零，并以重置后的位置作为新起点。
+        self.path_lengths[env_ids] = 0.0
+        self.last_positions[env_ids] = self.robot.data.root_pos_w[env_ids, :2]
+        self.path_length_started[env_ids] = True
         if self.task.debug:
             self._trajectory_counts[env_ids] = 0
         # 每回合同一批机体参数一致，回合之间重新采样。

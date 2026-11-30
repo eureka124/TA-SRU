@@ -123,6 +123,8 @@ class EnvConfig:
     contact_force_weight: float = -1.0
     # 到达目标时一次性奖励的权重。
     goal_reached_weight: float = 3.0
+    # 到达目标是否结束回合（NavRL 等原论文不结束，仅记录成功）
+    terminate_on_goal: bool = True
     # 判定无人机到达目标的水平距离阈值，单位为米。
     goal_threshold: float = 0.4
     # 训练全程固定的碰撞判定力阈值，单位为牛顿。

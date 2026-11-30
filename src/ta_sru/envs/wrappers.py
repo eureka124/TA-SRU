@@ -106,6 +106,8 @@ class IsaacLabWrapper:
             "evaluation_active",
             "episode_start_toa",
             "episode_id",
+            "path_length",
+            "episode_success",
         )
         # 每个批量字段只传回 CPU 一次，避免按环境逐项触发 GPU 同步。
         host_extras = {

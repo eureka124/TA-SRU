@@ -120,6 +120,10 @@ class EvaluationStats:
         }
 
     def record(self, maze: str, info: dict, path_length: float | None = None) -> str | None:
+        # 某些原论文（NavRL）不因到达目标结束回合，用"曾成功"标记判定。
+        if "episode_success" in info:
+            info = dict(info)
+            info["success"] = info["episode_success"]
         counts = self.counts[maze]
         if sum(counts.values()) >= self.target:
             return None

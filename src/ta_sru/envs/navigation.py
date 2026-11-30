@@ -590,10 +590,18 @@ class NavigationEnv(DirectRLEnv):
         local_xy = self.robot.data.root_pos_w[:, :2] - self.map_origins[:, :2]
         outside = torch.any(torch.abs(local_xy) > self.task.arena_half_extent, dim=-1)
         time_out = self.episode_length_buf >= self.max_episode_length - 1
-        terminated = success | collided | outside
+        if self.task.terminate_on_goal:
+            terminated = success | collided | outside
+        else:
+            # 原论文（如 NavRL）不因到达目标而结束回合，此处只记录"本回合曾成功"。
+            terminated = collided | outside
+            if not hasattr(self, "episode_success"):
+                self.episode_success = torch.zeros_like(success)
+            self.episode_success |= success
 
         self.extras = {
             "success": success.clone(),
+            "episode_success": getattr(self, "episode_success", success).clone(),
             "collided": collided.clone(),
             "time_out": time_out.clone(),
             "outside": outside.clone(),
@@ -675,10 +683,14 @@ class NavigationEnv(DirectRLEnv):
         # 动作观测和平滑惩罚的缓存只属于当前回合。
         self.actions[env_ids] = 0.0
         self.previous_actions[env_ids] = 0.0
-        # 路径长度按回合清零，并以重置后的位置作为新起点。
+        # 路径长度按回合清零。此处的 root_pos_w 仍是重置前的位置，
+        # 而新回合起点要等 DirectRLEnv 写回后才生效，因此先把累加标志置 False，
+        # 让下一策略步只刷新起点、不计入位移，避免把重置瞬移算进路径。
+        if hasattr(self, "episode_success"):
+            self.episode_success[env_ids] = False
         self.path_lengths[env_ids] = 0.0
         self.last_positions[env_ids] = self.robot.data.root_pos_w[env_ids, :2]
-        self.path_length_started[env_ids] = True
+        self.path_length_started[env_ids] = False
         if self.task.debug:
             self._trajectory_counts[env_ids] = 0
         # 每回合同一批机体参数一致，回合之间重新采样。

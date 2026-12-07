@@ -27,6 +27,14 @@ RECURRENT_TYPES = ("sru-lstm", "sru-gru", "sru-lstm-gate", "lstm")
 SCENE_TYPES = ("dfs", "obstacles")
 
 
+def _triple(text: str) -> tuple[float, float, float]:
+    """解析逗号分隔的三元组，例如 ``0,-0.5,-1.047``。"""
+    parts = [float(item) for item in text.split(",")]
+    if len(parts) != 3:
+        raise argparse.ArgumentTypeError("需要 vx,vy,yaw 三个逗号分隔的数值")
+    return (parts[0], parts[1], parts[2])
+
+
 def parse_args() -> argparse.Namespace:
     from isaaclab.app import AppLauncher
 
@@ -163,6 +171,18 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=None,
         help="固定 TOA 量程；新训练默认自动计算，恢复时默认沿用 checkpoint",
+    )
+    parser.add_argument(
+        "--action-low",
+        type=_triple,
+        default=None,
+        help="动作下界 vx,vy,yaw（逗号分隔），用于部署限幅训练",
+    )
+    parser.add_argument(
+        "--action-high",
+        type=_triple,
+        default=None,
+        help="动作上界 vx,vy,yaw（逗号分隔），用于部署限幅训练",
     )
     parser.add_argument(
         "--debug",
@@ -336,6 +356,8 @@ def main() -> None:
             "u_shape_opening",
             "u_shape_yaw_jitter_deg",
             "obstacle_min_separation",
+            "action_low",
+            "action_high",
             "toa_resolution",
             "episode_seconds",
             "safety_margin",

@@ -34,6 +34,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--network-device", default=None)
+    parser.add_argument("--set-cylinder-count", type=int, default=None,
+                        help="评估时覆盖圆柱数量（环境泛化测试，不重新训练）")
+    parser.add_argument("--set-u-shape-count", type=int, default=None,
+                        help="评估时覆盖 U 形障碍数量（环境泛化测试）")
+    parser.add_argument("--allow-scene-mismatch", action="store_true",
+                        help="允许评估地图与 checkpoint 场景清单不一致（环境泛化测试）")
     parser.add_argument(
         "--debug",
         action=argparse.BooleanOptionalAction,
@@ -99,6 +105,10 @@ def main() -> int:
         # 显式覆盖本次评估时限，避免 checkpoint 中的旧值覆盖用户指定值。
         if args.episode_seconds is not None:
             env_values["episode_seconds"] = args.episode_seconds
+        if args.set_cylinder_count is not None:
+            env_values["cylinder_count"] = args.set_cylinder_count
+        if args.set_u_shape_count is not None:
+            env_values["u_shape_count"] = args.set_u_shape_count
         env_values["num_envs"] = args.num_envs
         env_values["evaluation_episodes_per_map"] = args.episodes_per_map
         run_dir = (
@@ -164,7 +174,7 @@ def main() -> int:
         stage = "创建仿真环境"
         isaac_config = make_isaac_env_cfg(task_config, sim_device=args.device)
         env = IsaacLabWrapper(NavigationEnv(isaac_config, task_config))
-        if env.scene_manifest != checkpoint["scene_manifest"]:
+        if not args.allow_scene_mismatch and env.scene_manifest != checkpoint["scene_manifest"]:
             raise ValueError("评估地图/目标池与 checkpoint 记录不一致")
 
         stage = "创建策略并加载 checkpoint"

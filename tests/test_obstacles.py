@@ -17,7 +17,7 @@ from ta_sru.envs.maze import (
     scene_version,
 )
 from ta_sru.envs.obstacles import generate_obstacle_field, u_shape_solids
-from ta_sru.envs.primitives import Disc, footprint_distance, footprint_sdf
+from ta_sru.envs.primitives import Disc, footprint_distance, footprint_sdf, solid_record
 from ta_sru.envs.toa import (
     build_toa_bank,
     components,
@@ -45,6 +45,11 @@ class ObstacleFieldTests(unittest.TestCase):
         config = self.config()
         self.assertEqual(config.u_shape_count, 10)
         self.assertEqual(config.u_shape_opening, 2.4)
+        # 两条臂与中间墙体等长。
+        self.assertEqual(
+            config.u_shape_arm_length,
+            config.u_shape_opening + 2 * config.u_shape_arm_thickness,
+        )
         maze = generate_obstacle_field(config, 20261010)
         groups = maze.obstacles
         self.assertEqual(len(groups), config.cylinder_count + config.u_shape_count)
@@ -56,22 +61,32 @@ class ObstacleFieldTests(unittest.TestCase):
             self.assertEqual(cylinder.radius, config.cylinder_radius)
             self.assertEqual((cylinder.z0, cylinder.z1), (0.0, config.arena_height))
         expected = u_shape_solids(config, 0.0, 0.0, 0.0)
-        jitter = math.radians(config.u_shape_yaw_jitter_deg)
+        yaw_jitter = math.radians(config.u_shape_yaw_jitter_deg)
+        arm_jitter = math.radians(config.u_shape_arm_angle_jitter_deg)
         for group in u_shapes:
             back, upper, lower = group
-            # 每个 U 形可以相对地图开口方向随机旋转，但几何结构必须保持。
-            self.assertEqual(upper.yaw, back.yaw)
-            self.assertEqual(lower.yaw, back.yaw)
-            delta = (back.yaw - maze.opening_yaw + math.pi) % (2 * math.pi) - math.pi
-            self.assertLessEqual(abs(delta), jitter + 1e-9)
-            direction = np.array((np.cos(back.yaw), np.sin(back.yaw)))
-            lateral = np.array((-direction[1], direction[0]))
-            self.assertGreater(np.array((upper.x - back.x, upper.y - back.y)) @ direction, 0)
-            self.assertGreater(np.array((lower.x - back.x, lower.y - back.y)) @ direction, 0)
-            self.assertAlmostEqual(
-                np.array((upper.x - lower.x, upper.y - lower.y)) @ lateral
-                - (upper.size_y + lower.size_y) / 2,
-                config.u_shape_opening,
+            # 背墙仍在地图开口方向附近随机旋转，两条臂再各自偏转。
+            back_delta = (back.yaw - maze.opening_yaw + math.pi) % (
+                2 * math.pi
+            ) - math.pi
+            self.assertLessEqual(abs(back_delta), yaw_jitter + 1e-9)
+            for arm, side in ((upper, 1.0), (lower, -1.0)):
+                arm_delta = (arm.yaw - back.yaw + math.pi) % (2 * math.pi) - math.pi
+                self.assertLessEqual(abs(arm_delta), arm_jitter + 1e-9)
+                direction = np.array((math.cos(back.yaw), math.sin(back.yaw)))
+                lateral = np.array((-direction[1], direction[0]))
+                self.assertGreater(
+                    np.array((arm.x - back.x, arm.y - back.y)) @ direction, 0
+                )
+                self.assertGreater(
+                    side * np.array((arm.x - back.x, arm.y - back.y)) @ lateral, 0
+                )
+                # 臂的近端伸进背墙半个臂厚：墙角始终交叉重叠。
+                self.assertEqual(footprint_distance(arm, back), 0.0)
+            # 两条臂的偏转不能把开口夹死，U 的内部仍要能进入。
+            self.assertGreaterEqual(
+                footprint_distance(upper, lower),
+                config.obstacle_min_separation - 1e-9,
             )
             for solid, reference in zip(group, expected):
                 self.assertEqual(
@@ -93,6 +108,45 @@ class ObstacleFieldTests(unittest.TestCase):
                             footprint_distance(solid, other),
                             config.obstacle_min_separation - 1e-9,
                         )
+
+    def test_u_shape_arms_match_wall_length_and_tilt_within_jitter(self):
+        config = self.config()
+        thickness = config.u_shape_arm_thickness
+        wall = config.u_shape_opening + 2 * thickness
+        self.assertEqual(config.u_shape_arm_length, wall)
+        tilt = math.radians(config.u_shape_arm_angle_jitter_deg)
+        cases = (
+            (0.0, 0.0),
+            (tilt, -tilt),
+            (-tilt, tilt),
+        )
+        for arm_angles in cases:
+            back, upper, lower = u_shape_solids(config, 0.0, 0.0, 0.0, arm_angles)
+            self.assertEqual((back.size_x, back.size_y), (thickness, wall))
+            self.assertEqual(back.yaw, 0.0)
+            for arm, angle, side in (
+                (upper, arm_angles[0], 1.0),
+                (lower, arm_angles[1], -1.0),
+            ):
+                self.assertEqual(arm.yaw, angle)
+                # 臂的可见长度与中间墙体相同，多出的半个臂厚埋进背墙。
+                self.assertAlmostEqual(arm.size_x - thickness / 2.0, wall)
+                self.assertEqual(arm.size_y, thickness)
+                self.assertLessEqual(abs(angle), tilt + 1e-12)
+                # 臂的近端与背墙交叉重合，墙角处没有缝。
+                self.assertEqual(footprint_distance(back, arm), 0.0)
+                self.assertGreater(arm.x, back.x)
+                self.assertGreater(side * (arm.y - back.y), 0.0)
+
+    def test_u_shape_solids_are_reproducible_per_arm(self):
+        config = self.config()
+        first = generate_obstacle_field(config, 17)
+        again = generate_obstacle_field(config, 17)
+        self.assertEqual(first.content_hash, again.content_hash)
+        self.assertEqual(
+            [solid_record(solid) for group in first.obstacles for solid in group],
+            [solid_record(solid) for group in again.obstacles for solid in group],
+        )
 
     def test_separation_is_confirmed_by_boundary_sampling(self):
         """沿水平截面边界采样复核间距，不依赖成对测距公式本身。"""
@@ -200,10 +254,18 @@ class ObstacleFieldTests(unittest.TestCase):
         for maze in maps:
             for group in maze.obstacles:
                 if len(group) == 3:
-                    jitter = math.radians(config.u_shape_yaw_jitter_deg)
-                    for solid in group:
-                        delta = (solid.yaw - maze.opening_yaw + math.pi) % (2 * math.pi) - math.pi
-                        self.assertLessEqual(abs(delta), jitter + 1e-9)
+                    back, upper, lower = group
+                    yaw_jitter = math.radians(config.u_shape_yaw_jitter_deg)
+                    arm_jitter = math.radians(config.u_shape_arm_angle_jitter_deg)
+                    back_delta = (back.yaw - maze.opening_yaw + math.pi) % (
+                        2 * math.pi
+                    ) - math.pi
+                    self.assertLessEqual(abs(back_delta), yaw_jitter + 1e-9)
+                    for arm in (upper, lower):
+                        arm_delta = (arm.yaw - back.yaw + math.pi) % (
+                            2 * math.pi
+                        ) - math.pi
+                        self.assertLessEqual(abs(arm_delta), arm_jitter + 1e-9)
 
     def test_starts_face_openings_and_goals_are_on_opposite_side(self):
         config = self.config(train_map_count=4, eval_map_count=2)
@@ -268,6 +330,7 @@ class ObstacleFieldTests(unittest.TestCase):
                     "old-toa-version",
                     "obstacle-field-point-toa-start-normalized-v1",
                     "obstacle-field-point-toa-start-normalized-v2",
+                    "obstacle-field-opposite-sides-point-toa-v4",
                     None,
                 ):
                     checkpoint["scene_manifest"]["scene_version"] = incompatible_version
@@ -307,6 +370,8 @@ class ObstacleFieldTests(unittest.TestCase):
         u_shapes = obstacle.manifest["obstacle_field"]["u_shapes"]
         self.assertEqual(u_shapes["count"], 10)
         self.assertEqual(u_shapes["opening"], 2.4)
+        self.assertEqual(u_shapes["arm_length"], 3.0)
+        self.assertEqual(u_shapes["arm_angle_jitter_deg"], 20.0)
         self.assertEqual(u_shapes["opening_direction"], "uniform_random_per_map")
         self.assertEqual(obstacle.manifest["sampling"]["goal_region"], "opposite_side_outer_band")
 
@@ -365,6 +430,8 @@ class ObstacleFieldTests(unittest.TestCase):
             "u_shape_count",
             "u_shape_arm_length",
             "u_shape_arm_thickness",
+            "u_shape_arm_angle_jitter_deg",
+            "u_shape_yaw_jitter_deg",
             "u_shape_opening",
             "obstacle_min_separation",
         ):
@@ -386,6 +453,8 @@ class ObstacleFieldTests(unittest.TestCase):
             self.config(cylinder_count=-1).validate()
         with self.assertRaisesRegex(ValueError, "obstacle_min_separation"):
             self.config(obstacle_min_separation=-0.1).validate()
+        with self.assertRaisesRegex(ValueError, "u_shape_arm_angle_jitter_deg"):
+            self.config(u_shape_arm_angle_jitter_deg=90.0).validate()
         with self.assertRaisesRegex(ValueError, "栅格宽度"):
             self.config(arena_size=8.0).validate()
         # 障碍物尺寸远大于场地时必须给出可读的失败信息。

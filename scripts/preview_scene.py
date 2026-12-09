@@ -42,6 +42,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--u-shape-opening", type=float, default=None)
     parser.add_argument("--u-shape-yaw-jitter", type=float, default=None,
                         help="每个 U 形障碍的随机旋转幅度（度）")
+    parser.add_argument("--u-shape-arm-angle-jitter", type=float, default=None,
+                        help="每条 U 形臂相对中间墙体的随机偏转幅度（度）")
     args = parser.parse_args()
     if args.maps <= 0 or args.pixels <= 0 or args.episodes < 0:
         parser.error("--maps 与 --pixels 必须为正数，--episodes 不能为负数")
@@ -71,6 +73,8 @@ def build_config(args: argparse.Namespace) -> EnvConfig:
         values["u_shape_opening"] = args.u_shape_opening
     if args.u_shape_yaw_jitter is not None:
         values["u_shape_yaw_jitter_deg"] = args.u_shape_yaw_jitter
+    if args.u_shape_arm_angle_jitter is not None:
+        values["u_shape_arm_angle_jitter_deg"] = args.u_shape_arm_angle_jitter
     if args.obstacle_min_separation is not None:
         values["obstacle_min_separation"] = args.obstacle_min_separation
     if args.cylinder_count is not None:

@@ -357,6 +357,8 @@ def build_toa_bank(config: EnvConfig) -> ToaBank:
                 "count": config.u_shape_count,
                 "arm_length": config.u_shape_arm_length,
                 "arm_thickness": config.u_shape_arm_thickness,
+                "arm_angle_jitter_deg": config.u_shape_arm_angle_jitter_deg,
+                "yaw_jitter_deg": config.u_shape_yaw_jitter_deg,
                 "opening": config.u_shape_opening,
                 "opening_direction": "uniform_random_per_map",
             },

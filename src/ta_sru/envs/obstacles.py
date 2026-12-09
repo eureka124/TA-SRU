@@ -19,8 +19,9 @@ from ta_sru.envs.primitives import Box, Disc, Solid, footprint_distance
 # 一张地图摆不下时换子种子重试的总次数，以及单个障碍物的采样次数上限。
 MAP_ATTEMPTS = 32
 PLACEMENT_ATTEMPTS = 256
-# 泊松盘采样中每个活跃点尝试新候选点的次数。
-POISSON_CANDIDATES = 30
+# 泊松盘采样中每个活跃点尝试新候选点的次数。U 形加长后占用面积接近场地容量，
+# 候选点太少时圆柱会提前饱和、放不满默认数量，因此取 60。
+POISSON_CANDIDATES = 60
 # 摆放随机子流编号，与地图种子共同决定障碍物布局。
 PLACEMENT_SALT = 5209
 
@@ -92,15 +93,23 @@ def _sample_u_shape(
     if limit <= 0.0:
         return None
     jitter = math.radians(config.u_shape_yaw_jitter_deg)
+    arm_jitter = math.radians(config.u_shape_arm_angle_jitter_deg)
     for _ in range(PLACEMENT_ATTEMPTS):
-        # 每个 U 形在地图开口方向附近随机旋转，打破整齐排列、增加穿行难度。
+        # 每个 U 形在地图开口方向附近随机旋转；两条臂再各自随机偏转，
+        # 打破平行臂的整齐结构、增加穿行难度。
         yaw = opening_yaw + (rng.uniform(-jitter, jitter) if jitter > 0.0 else 0.0)
+        arm_angles = rng.uniform(-arm_jitter, arm_jitter, size=2)
         group = u_shape_solids(
             config,
             rng.uniform(-limit, limit),
             rng.uniform(-limit, limit),
             yaw,
+            arm_angles,
         )
+        # 两条臂都向内偏时开口会收窄；保留至少一个最小间距的缝，
+        # 避免 U 形自己围成不可进入的封闭口袋。
+        if footprint_distance(group[1], group[2]) < separation:
+            continue
         if _keeps_distance(group, blocking, separation):
             return group
     return None
@@ -195,39 +204,43 @@ def _first_cylinder(
 
 
 def u_shape_solids(
-    config: EnvConfig, x: float, y: float, yaw: float
+    config: EnvConfig,
+    x: float,
+    y: float,
+    yaw: float,
+    arm_angles: tuple[float, float] = (0.0, 0.0),
 ) -> tuple[Solid, ...]:
-    """U 形障碍的三块墙：背墙加两条平行臂，开口朝局部 +x 方向。"""
+    """U 形障碍的三块墙：背墙加两条近垂直的臂，开口朝局部 +x 方向。
 
-    length = config.u_shape_arm_length
+    背墙长度由开口宽度与臂厚决定；两条臂默认与背墙等长，并各自绕背墙中面
+    与臂中线的交点旋转 ``arm_angles``（弧度）。臂的近端多伸出半个臂厚埋进
+    背墙，所以即使偏转 ±20°，墙角也始终交叉重叠、不会漏缝。
+    """
+
     thickness = config.u_shape_arm_thickness
-    opening = config.u_shape_opening
+    wall = config.u_shape_opening + 2.0 * thickness
+    arm_length = config.u_shape_arm_length
     height = config.arena_height
-    return (
-        _rotated_box(
-            x, y, yaw, -length / 2.0, 0.0, thickness, opening + 2.0 * thickness, height
-        ),
-        _rotated_box(
-            x,
-            y,
-            yaw,
-            thickness / 2.0,
-            (opening + thickness) / 2.0,
-            length,
-            thickness,
-            height,
-        ),
-        _rotated_box(
-            x,
-            y,
-            yaw,
-            thickness / 2.0,
-            -(opening + thickness) / 2.0,
-            length,
-            thickness,
-            height,
-        ),
-    )
+    # 从背墙中面到臂端的总长；多出的半个臂厚用来和背墙重叠成墙角。
+    arm_span = arm_length + thickness / 2.0
+    back_x = -arm_length / 2.0
+    solids = [_rotated_box(x, y, yaw, back_x, 0.0, thickness, wall, height)]
+    for side, angle in zip((1.0, -1.0), arm_angles):
+        cosine, sine = math.cos(angle), math.sin(angle)
+        solids.append(
+            _rotated_box(
+                x,
+                y,
+                yaw,
+                back_x + 0.5 * arm_span * cosine,
+                side * (wall - thickness) / 2.0 + 0.5 * arm_span * sine,
+                arm_span,
+                thickness,
+                height,
+                box_yaw=yaw + angle,
+            )
+        )
+    return tuple(solids)
 
 
 def _rotated_box(
@@ -239,14 +252,18 @@ def _rotated_box(
     size_x: float,
     size_y: float,
     height: float,
+    box_yaw: float | None = None,
 ) -> Box:
-    """把局部坐标下的长方体按 yaw 旋转后平移到 (x, y)。"""
+    """把局部坐标下的长方体按 yaw 旋转后平移到 (x, y)。
+
+    ``box_yaw`` 可单独指定长方体自身的朝向；省略时与摆放坐标系相同。
+    """
 
     cosine, sine = math.cos(yaw), math.sin(yaw)
     return Box(
         x + local_x * cosine - local_y * sine,
         y + local_x * sine + local_y * cosine,
-        yaw,
+        yaw if box_yaw is None else box_yaw,
         size_x,
         size_y,
         0.0,
@@ -255,10 +272,15 @@ def _rotated_box(
 
 
 def _u_shape_reach(config: EnvConfig) -> float:
-    """U 形障碍水平截面的外接圆半径。"""
+    """U 形障碍相对标称中心的最大外接圆半径，计入臂端最坏偏转。"""
 
-    half_x = (config.u_shape_arm_length + config.u_shape_arm_thickness) / 2.0
-    half_y = (config.u_shape_opening + 2.0 * config.u_shape_arm_thickness) / 2.0
+    thickness = config.u_shape_arm_thickness
+    wall = config.u_shape_opening + 2.0 * thickness
+    arm_length = config.u_shape_arm_length
+    jitter = math.radians(config.u_shape_arm_angle_jitter_deg)
+    # 臂端最多向外摆 arm_length * sin(jitter)；半个臂厚的旋转余量一并计入。
+    half_x = (arm_length + thickness) / 2.0 + 0.5 * thickness * math.sin(jitter)
+    half_y = wall / 2.0 + (arm_length + thickness / 2.0) * math.sin(jitter)
     return math.hypot(half_x, half_y)
 
 

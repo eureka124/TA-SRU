@@ -141,6 +141,13 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="每个 U 形障碍的随机旋转幅度（度，± 均匀分布）；0 表示保持对齐",
     )
+    parser.add_argument(
+        "--u-shape-arm-angle-jitter",
+        dest="u_shape_arm_angle_jitter_deg",
+        type=float,
+        default=None,
+        help="U 形每条臂相对中间墙体的随机偏转幅度（度，± 均匀分布）；0 表示严格垂直",
+    )
     parser.add_argument("--toa-cache-dir", default=None)
     parser.add_argument(
         "--toa-progress-weight",
@@ -354,6 +361,7 @@ def main() -> None:
             "u_shape_arm_length",
             "u_shape_arm_thickness",
             "u_shape_opening",
+            "u_shape_arm_angle_jitter_deg",
             "u_shape_yaw_jitter_deg",
             "obstacle_min_separation",
             "action_low",

@@ -53,10 +53,14 @@ class EnvConfig:
     cylinder_count: int = 60
     cylinder_radius: float = 0.3
     # 障碍场地的 U 形障碍数量、臂长、臂厚与开口宽度，单位为米。
+    # 臂长默认与中间墙体等长（即 u_shape_opening + 2 * u_shape_arm_thickness）。
     u_shape_count: int = 10
-    u_shape_arm_length: float = 1.5
+    u_shape_arm_length: float = 3.0
     u_shape_arm_thickness: float = 0.3
     u_shape_opening: float = 2.4
+    # 每条臂相对中间墙体法向的随机偏转幅度（度，均匀分布 ±该值）。
+    # 取值 0 时臂严格垂直；达到 90 度时臂会折回开口内，因此限制在 [0, 90)。
+    u_shape_arm_angle_jitter_deg: float = 20.0
     # 每个 U 形障碍相对地图开口方向的随机旋转幅度（度，均匀分布 ±该值）。
     u_shape_yaw_jitter_deg: float = 20.0
     # 障碍物之间、障碍物与围墙之间的最小表面间距，单位为米。
@@ -198,6 +202,8 @@ class EnvConfig:
             raise ValueError(f"场景类型必须是以下值之一：{', '.join(SCENE_TYPES)}")
         if self.u_shape_yaw_jitter_deg < 0.0:
             raise ValueError("u_shape_yaw_jitter_deg 不能为负")
+        if not 0.0 <= self.u_shape_arm_angle_jitter_deg < 90.0:
+            raise ValueError("u_shape_arm_angle_jitter_deg 必须位于 [0, 90)")
         if self.cylinder_count < 0 or self.u_shape_count < 0:
             raise ValueError("障碍物数量不能为负数")
         if self.maze_size < 5 or self.maze_size % 2 == 0:

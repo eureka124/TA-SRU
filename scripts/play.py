@@ -18,6 +18,14 @@ import warp  # noqa: F401
 from isaaclab.app import AppLauncher
 
 
+def _range_pair(text: str) -> tuple[float, float]:
+    """解析逗号分隔的 (min, max) 区间，例如 ``2.4,6.0``。"""
+    parts = [float(item) for item in text.split(",")]
+    if len(parts) != 2:
+        raise argparse.ArgumentTypeError("需要 min,max 两个逗号分隔的数值")
+    return (parts[0], parts[1])
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="评估 Hummingbird 导航策略")
     parser.add_argument("checkpoint")
@@ -38,6 +46,16 @@ def parse_args() -> argparse.Namespace:
                         help="评估时覆盖圆柱数量（环境泛化测试，不重新训练）")
     parser.add_argument("--set-u-shape-count", type=int, default=None,
                         help="评估时覆盖 U 形障碍数量（环境泛化测试）")
+    parser.add_argument("--set-u-shape-opening-range", type=_range_pair, default=None,
+                        help="评估时启用 U 形开口宽度随机化区间 min,max（米，如 2.4,6.0）")
+    parser.add_argument("--set-u-shape-arm-length-range", type=_range_pair, default=None,
+                        help="评估时启用 U 形臂长随机化区间 min,max（米，如 1.5,4.5）")
+    parser.add_argument("--set-u-shape-arm-thickness-range", type=_range_pair, default=None,
+                        help="评估时启用 U 形臂厚随机化区间 min,max（米，如 0.2,0.5）")
+    parser.add_argument("--set-d455-noise", action="store_true",
+                        help="评估时强制启用 RealSense D455 深度退化预设（零样本鲁棒性测试）")
+    parser.add_argument("--set-no-depth-noise", action="store_true",
+                        help="评估时强制关闭深度退化（干净深度对照测试）")
     parser.add_argument("--allow-scene-mismatch", action="store_true",
                         help="允许评估地图与 checkpoint 场景清单不一致（环境泛化测试）")
     parser.add_argument(
@@ -88,6 +106,7 @@ def main() -> int:
         stage = "导入项目模块"
         from ta_sru.config import EnvConfig
         from ta_sru.envs import IsaacLabWrapper, NavigationEnv, make_isaac_env_cfg
+        from ta_sru.envs.depth import D455_DEPTH_NOISE_PRESET
         from ta_sru.evaluation import (
             EvaluationStats,
             configure_evaluation,
@@ -109,6 +128,26 @@ def main() -> int:
             env_values["cylinder_count"] = args.set_cylinder_count
         if args.set_u_shape_count is not None:
             env_values["u_shape_count"] = args.set_u_shape_count
+        if args.set_u_shape_opening_range is not None:
+            env_values["u_shape_opening_range"] = args.set_u_shape_opening_range
+        if args.set_u_shape_arm_length_range is not None:
+            env_values["u_shape_arm_length_range"] = args.set_u_shape_arm_length_range
+        if args.set_u_shape_arm_thickness_range is not None:
+            env_values["u_shape_arm_thickness_range"] = (
+                args.set_u_shape_arm_thickness_range
+            )
+        if args.set_d455_noise and args.set_no_depth_noise:
+            raise ValueError("--set-d455-noise 与 --set-no-depth-noise 不能同时指定")
+        if args.set_d455_noise:
+            env_values.update(D455_DEPTH_NOISE_PRESET)
+        elif args.set_no_depth_noise:
+            env_values.update(
+                depth_noise_std_base=0.0,
+                depth_noise_std_quad=0.0,
+                depth_edge_dropout_prob=0.0,
+                depth_patch_dropout_prob=0.0,
+                depth_left_blind_cols=0,
+            )
         env_values["num_envs"] = args.num_envs
         env_values["evaluation_episodes_per_map"] = args.episodes_per_map
         run_dir = (
@@ -116,7 +155,7 @@ def main() -> int:
             if checkpoint_path.parent.name == "checkpoints"
             else checkpoint_path.parent
         )
-        # 不继承 checkpoint 中的调试状态；只有本次显式传入 --debug 才启用。
+        # 不继承 checkpoint 中的调试状态；默认开启录制，传入 --no-debug 关闭。
         env_values["debug"] = args.debug
         env_values["debug_output_dir"] = str(run_dir / "debug") if args.debug else None
         task_config = EnvConfig(**env_values)

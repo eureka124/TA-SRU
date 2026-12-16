@@ -35,7 +35,8 @@ USD 资产配置了 Git LFS。通过 Git 克隆后，如果资产仍是 LFS 指�
 | `scripts/controller_step_response.py` | 在独立无障碍场景中测试前向、侧向和偏航角速度阶跃与回零响应；默认悬停 1 秒、阶跃 6 秒、回零 6 秒，输出 CSV、运行摘要和曲线页面。`--plot-csv` 可从旧数据重新生成曲线，无需启动仿真。 |
 | `scripts/preview_scene.py` | 不启动仿真，把地图池渲染成 PNG 并打印障碍物数量与最小表面间距。 |
 | `scripts/train.py` | 新建或恢复训练，启动仿真，创建运行目录，保存配置、日志和 checkpoint。 |
-| `scripts/play.py` | 加载命令行指定的 checkpoint，运行独立 DFS 地图池的评估，保存统计及可选回放。 |
+| `scripts/play.py` | 加载命令行指定的 checkpoint，运行独立地图池评估，保存统计及默认开启的回放。 |
+| `scripts/plot_training_curves.py` | 从多个运行的 TensorBoard 事件文件生成训练曲线静态对比图，无需启动 TensorBoard。 |
 | `scripts/progress_to_tensorboard.py` | 将已有训练 `progress.csv` 回填为 TensorBoard 事件。 |
 | `scripts/export_actor.py` | 从训练 checkpoint 导出只包含 Actor 权重及相关配置的 PyTorch 文件，无需启动仿真。 |
 
@@ -55,12 +56,14 @@ USD 资产配置了 Git LFS。通过 Git 克隆后，如果资产仍是 LFS 指�
 | `src/ta_sru/envs/wrappers.py` | 将仿真接口转换为 PPO 使用的 NumPy 观测、奖励、终止标记和 episode 信息。 |
 | `src/ta_sru/envs/toa.py` | 用 FMM 构建 Time of Arrival（TOA）地图，进行采样、局部裁剪和调试图输出。 |
 | `src/ta_sru/envs/depth.py` | 深度观测预处理：非有限值替换、4×4 最小池化下采样、量程外置 0。 |
-| `src/ta_sru/models/actor_critic.py` | 非对称 Actor-Critic：Actor 使用深度图和机体状态，Critic 额外使用局部 TOA。 |
+| `src/ta_sru/models/actor_critic.py` | 非对称 Actor-Critic：Actor 使用深度图和机体状态，Critic 额外使用局部 TOA 与 8 维特权标量 `critic_state`。 |
 | `src/ta_sru/models/depth_encoder.py` | 历史 RegNetX 冻结编码器，保留作对照，当前默认网络不调用。 |
 | `src/ta_sru/models/recurrent.py` | SRU 系列、PyTorch LSTM 及普通 PPO 的前馈模块，包含循环状态重置。 |
 | `src/ta_sru/models/hummingbird.py` | 飞机参数定义、四元数运算及动力学辅助函数。 |
 | `src/ta_sru/models/hummingbird_asset.py` | 将本地 Hummingbird USD 资产配置为 Isaac Lab 飞行器。 |
-| `src/ta_sru/models/lee_controller.py` | Lee 控制器，将目标运动转换为飞行器控制量。 |
+| `src/ta_sru/models/lee_controller.py` | Lee 控制器，将目标运动转换为飞行器总推力与力矩。 |
+| `src/ta_sru/models/px4_controller.py` | 可选 PX4 串级控制器封装（依赖外部 `rlPx4Controller`，目前不使用，仅保留接入可能）。 |
+| `src/ta_sru/models/navigation_control.py` | 训练与阶跃测试共用的机体系速度/偏航角速度到控制量转换。 |
 | `src/ta_sru/algorithms/buffer.py` | 存放 rollout、计算 GAE、生成前馈或循环训练批次；完整 buffer 存放在 CPU 内存。 |
 | `src/ta_sru/algorithms/ppo.py` | 采样、PPO 更新、训练指标、checkpoint 保存和恢复，同时支持普通及循环 PPO。 |
 | `src/ta_sru/debug/playback.py` | 按回合采集深度、动作、状态和场景，生成 NPZ、MP4、JSON、HTML 及回放索引。 |
@@ -83,12 +86,12 @@ USD 资产配置了 Git LFS。通过 Git 克隆后，如果资产仍是 LFS 指�
 | `tests/test_obstacles.py` | 障碍场地数量与间距、独立边界点复核、自由空间连通性、网格范围及场景版本校验。 |
 | `tests/test_core.py` | 网络、控制器惯性补偿、接触历史、TOA 归一化、buffer、PPO 更新和日志测试。 |
 | `pyproject.toml` | Python 包信息、依赖及打包配置。 |
-| `.gitignore` | 排除运行产物、缓存等；部分本地 shell 脚本也被忽略。 |
+| `.gitignore` | 排除运行产物、缓存等。 |
 | `.gitattributes` | Git 文件属性配置。 |
 | `THIRD_PARTY_NOTICES.md` | 控制器及 SRU 实现的第三方来源和许可证。 |
 | `runs/` | 训练日志、checkpoint、评估统计和 debug 回放，通常不纳入 Git。 |
 
-HXY 的训练参数可直接写在本地 shell 脚本中。脚本需先激活 Isaac Lab 环境；本地 shell 脚本可能包含机器专用设置，使用前检查其内容。
+HXY 的训练参数可直接写在仓库内的 shell 脚本中。脚本需先激活 Isaac Lab 环境，使用前可按需检查其中参数。
 
 ## 3. 如何训练
 
@@ -195,7 +198,14 @@ python scripts/train.py \
 | `--toa-cache-dir` | `.cache/dfs_toa` | 可复用磁盘缓存，损坏项自动重建；无法写入时仍用内存缓存。 |
 | `--min-start-goal-distance` | `8.0` | 起终点最小水平直线距离，米。 |
 | `--safety-margin` / `--spawn-margin` | `0.1` / `0.1` | 障碍膨胀及额外出生余量，米。 |
-| `--episode-seconds` | `40` | 回合时长，秒；长绕行路径是否适配需通过短检查评估。 |
+| `--episode-seconds` | `160.0` | 回合时长，秒；默认 4 Hz 策略频率对应 640 步。 |
+| `--action-low` / `--action-high` | `(0.0, -2.0, -π/3)` / `(2.0, 2.0, +π/3)` | 动作上下界 `vx,vy,yaw`（逗号分隔，单位 `m/s, m/s, rad/s`）；用于部署限幅训练。 |
+| `--controller-type` | `lee` | 低层控制器：当前使用本地 `lee` 控制器；`px4`（`rlPx4Controller`）目前不使用，仅保留接入可能。 |
+| `--actuator-lag-min` / `--actuator-lag-max` | `0.0` / `0.0` | 总推力一阶滞后时间常数随机化区间（秒）；默认关闭，力矩保持即时。 |
+| `--actuator-gain-min` / `--actuator-gain-max` | `1.0` / `1.0` | 总推力增益误差随机化区间；默认关闭。 |
+| `--toa-progress-weight` / `--goal-velocity-weight` | `5.0` / `0.0` | 起点归一化 TOA 进度奖励权重，以及朝目标方向速度奖励（$v\cdot\cos\theta$）权重。 |
+| `--goal-reached-weight` / `--contact-force-weight` / `--action-smoothness-weight` | `3.0` / `-1.0` / `-0.01` | 到达目标一次性奖励、接触力归一化惩罚与相邻步动作变化量（L2）惩罚权重。 |
+| `--symmetric-critic` | 关闭 | 启用网络对称 Critic（`tutorial_cnn_sym_v1`）：编码器与 MLP 结构与 Actor 完全一致，不读取任何特权观测。 |
 | `--toa-normalization-max` | 新训练自动计算 | Critic 的固定 TOA 量程；省略时新训练使用静态地图的可通行最大值，恢复训练沿用 checkpoint。 |
 | `--network-device` | 跟随 `--device` | 网络设备；`--device` 指定仿真设备。 |
 | `--log-dir` | `runs` | 日志根目录。 |
@@ -222,7 +232,7 @@ python scripts/train.py \
 
 独立监控进程可以记录训练子进程被 SIGKILL 终止的状态，但 SIGKILL 无法生成 Python traceback，也无法保存 checkpoint。若监控进程也被系统杀死，状态可能停留在 `running`；结合进程是否仍存活和系统日志判断。日志监控不会自动判定 OOM。
 
-本地 `train_hxy.sh` 会显示每次训练的退出码，失败后继续下一种模型；任一次失败则整个批次返回非零。所有 `.sh` 文件仍只在本地维护，不纳入 Git。
+训练批次脚本会显示每次训练的退出码，失败后继续下一种模型；任一次失败则整个批次返回非零。
 
 ### 中断与恢复
 
@@ -255,7 +265,7 @@ PPO 使用 SRU 参考导航项目的自适应学习率，不再因 KL 提前停�
 
 地图池在启动时按种子生成，默认训练 64 张、评估 16 张，每图 8 个目标。重置时随机选择训练地图与目标，并从同一可达分量采样合法起点，初始朝向目标、速度清零。目标坐标不抖动。场景只包含平地和墙体，碰撞与相机使用同一静态网格。
 
-训练和评估的碰撞力阈值全程固定为 0.1 N，接触惩罚从第一步起使用完整强度，不随训练进度变化。接触力归一化使用固定阈值。各奖励项按权重直接加总，不再统一缩放：默认成功奖励为 +3，达到碰撞阈值时的接触惩罚为 −1，TOA 进度项的权重为 5。日志中的 `contact_penalty_scale` 保留为常数 1。恢复旧 checkpoint 时将碰撞阈值统一迁移到 0.1 N，并忽略已废弃的最小碰撞阈值和接触惩罚渐增字段；旧模型也使用新的奖励定义，其 Critic 和优化器状态需要适应新尺度，历史回报和最佳回报不可直接与新回报比较。
+训练和评估的碰撞力阈值全程固定为 0.1 N，接触惩罚从第一步起使用完整强度，不随训练进度变化。接触力归一化使用固定阈值。各奖励项按权重直接加总，不再统一缩放：默认成功奖励为 +3，达到碰撞阈值时的接触惩罚为 −1，TOA 进度项权重为 5，相邻步动作变化量惩罚权重为 −0.01，朝目标方向速度奖励权重为 0。日志中的 `contact_penalty_scale` 保留为常数 1。恢复旧 checkpoint 时将碰撞阈值统一迁移到 0.1 N，并忽略已废弃的最小碰撞阈值和接触惩罚渐增字段；旧模型也使用新的奖励定义，其 Critic 和优化器状态需要适应新尺度，历史回报和最佳回报不可直接与新回报比较。
 
 接触检测和接触惩罚都取当前策略步全部物理子步、全部机体部件的最大接触力，不再只看最后一个子步。历史窗口随 `control_decimation` 调整，避免漏掉碰撞后弹开的短暂接触，也避免重复计入上一策略步。回合重置会清零当前及历史动作缓存。
 
@@ -359,7 +369,9 @@ python scripts/play.py runs/<运行名>/checkpoints/model_best.pt \
 | `--episodes-per-map` | 每张地图的完整回合目标数，默认 100。 |
 | `--episode-seconds` | 单回合仿真时限（秒），必须为有限正数；默认沿用 checkpoint，传入 `160` 可覆盖为 160 秒。 |
 | `--num-envs` | 并行实例数，默认 6，至少 1。 |
-| `--debug` | 按开始顺序预选每张地图第 50 回合附近的 4 个完整回合保存回放；默认第 49–52 个。 |
+| `--debug` / `--no-debug` | 默认开启；按开始顺序预选每张地图第 50 回合附近的 4 个完整回合保存回放（默认第 49–52 个），传入 `--no-debug` 关闭。 |
+| `--set-cylinder-count` / `--set-u-shape-count` | 可选，评估时覆盖障碍场地圆柱或 U 形障碍数量（环境泛化测试，需配合 `--allow-scene-mismatch`）。 |
+| `--allow-scene-mismatch` | 允许评估地图池与 checkpoint 记录的场景清单不一致（用于障碍密度泛化测试）。 |
 | `--steps` | 可选的向量步数上限；达到后提前退出，不保证回合配额完成。 |
 | `--output-dir` | 自定义统计输出目录，必须是尚不存在的新目录；不改变 debug 保存路径。 |
 | `--device`、`--network-device` | 仿真与网络设备。 |
@@ -397,11 +409,11 @@ python -m json.tool runs/<运行名>/evaluation/eval_<时间戳>/summary.json
 | `checkpoint` | 本次评估模型的绝对路径。 |
 | `num_envs`、`collision_force_threshold` | 实际评估实例数和碰撞阈值。 |
 | `episode_seconds`、`policy_dt` | 本次评估实际采用的单回合仿真时限和策略步长，单位为秒。 |
-| `scene_manifest` | 地图种子、摘要、目标栅格和场景版本。 |
+| `scene_manifest`、`seed`、`toa_normalization_max` | 地图种子、摘要、目标栅格、场景版本及训练 TOA 观测量程。 |
 | `episodes_per_map` | 每张地图目标回合数。 |
 | `complete` | 所有评估地图是否全部完成目标配额。 |
-| `maps.eval_000` 等 | 各地图的计数和比例。 |
-| `overall` | 已计入回合的整体计数和比例。 |
+| `maps.eval_000` 等 | 各地图的计数、比例及平均路径长度（`path_length_mean`、`path_length_success_mean`）。 |
+| `overall` | 已计入回合的整体计数、比例及平均路径长度。 |
 
 每张地图及 `overall` 都包含 `episodes`、`success`、`collision`、`timeout` 和对应的 `success_rate`、`collision_rate`、`timeout_rate`。比例取值为 0–1，例如 `0.85` 表示 85%；没有已完成回合时比例为 `null`。
 
@@ -428,17 +440,18 @@ python -m json.tool runs/<运行名>/evaluation/eval_<时间戳>/summary.json
 | `episode_start_toa` | 本回合进度奖励的固定分母。 |
 | `outcome` | `success`、`collision` 或 `timeout`。 |
 | `steps` | 本回合的策略步数，不是物理子步数。 |
+| `path_length` | 本回合累计水平路径长度（米）。 |
 | `return` | 本回合累计环境奖励。 |
 
 程序在有回合完成时刷新统计文件，可以在评估运行中查看。正式比较时，先核对 `complete`、checkpoint、地图摘要和每张地图样本数，再比较比例。
 
 ### 查看 debug 视频与轨迹
 
-评估时启用：
+`play.py` 默认已开启 `--debug`（不需要录制回放时可传入 `--no-debug` 关闭）：
 
 ```bash
 python scripts/play.py runs/<运行名>/checkpoints/model_best.pt \
-  --headless --device cuda:0 --num-envs 6 --debug
+  --headless --device cuda:0 --num-envs 6
 ```
 
 打开启动日志打印的 `debug/play_<时间戳>/index.html`，点击某个回合进入回放。网页包含深度视频、请求/执行动作、实际运动状态和俯视轨迹，支持播放、调速、逐帧及拖动定位。
@@ -467,11 +480,11 @@ python scripts/play.py runs/<运行名>/checkpoints/model_best.pt \
 ```text
 Isaac Sim / PhysX → NavigationEnv → IsaacLabWrapper → PPO
 深度图 + 8 维机体状态 → Actor → 目标前向速度、侧向速度、偏航角速度
-深度图 + 机体状态 + 局部 TOA → Critic → 状态价值
-策略动作 → Lee 控制器 → 无人机物理运动
+深度图 + 机体状态 + 局部 TOA + 8 维特权标量（critic_state） → Critic → 状态价值
+策略动作（clamp 限幅） → Lee 控制器（保留 PX4 可选接入） → 无人机物理运动
 ```
 
-默认物理频率为 120 Hz，每 5 个物理步执行一次策略决策，即 24 Hz。修改地图生成看 `envs/maze.py`，修改奖励/终止看 `envs/navigation.py`，修改网络看 `models/actor_critic.py`、`models/recurrent.py`、`models/depth_encoder.py` 和 `NetworkConfig`。
+默认物理频率为 **128 Hz**（`physics_dt = 1/128`），每 **32** 个物理步执行一次策略决策（`control_decimation = 32`），即 **4 Hz**（`policy_dt = 0.25 s`）；无障碍阶跃测试脚本 `scripts/controller_step_response.py` 单独使用 `control_decimation = 4`（32 Hz）。动作空间为 3 维机体系指令 `(vx, vy, yaw_rate)`，当前分支采用无界高斯输出加环境 `clamp` 限幅，默认上下限为 `action_low = (0.0, -2.0, -π/3)`、`action_high = (2.0, 2.0, +π/3)`（单位依次为 `m/s`、`m/s`、`rad/s`），新训练可通过 `--action-low` / `--action-high` 覆盖。`robot_state` 中的机体系目标相对位置 `(x, y)` 默认截断至 **±20 m**（`relative_goal_clip = 20.0`；旧 checkpoint 恢复与评估自动兼容原 ±5 m 截断）。修改地图生成看 `envs/maze.py` 和 `envs/obstacles.py`，修改奖励/终止看 `envs/navigation.py`，修改网络看 `models/actor_critic.py`、`models/recurrent.py`、`models/depth_encoder.py` 和 `NetworkConfig`。
 
 ### 网络结构（对齐 tutorial）
 
@@ -483,15 +496,15 @@ Isaac Sim / PhysX → NavigationEnv → IsaacLabWrapper → PPO
 | Critic 深度图 | `1→8`（2×2）、`8→16`（3×3） | 池化到 2×3，展平 96，线性层输出 192 |
 | Critic TOA | `1→8`（2×2）、`8→16`（3×3） | 池化到 2×3，展平 96，线性层输出 192 |
 
-各卷积步长为 1、无填充，后接 LeakyReLU。Actor 与 Critic 分别持有 `8→192` 的机体状态线性层：Actor 将深度图与状态特征相加，Critic 将深度图、状态与 TOA 特征相加。融合输出为 **192 维**，直接送入各自的循环网络，默认 SRU-LSTM、隐藏维度 **256**、一层；没有额外循环前投影。循环后的 Actor MLP 为 **[512,512]**，Critic MLP 为 **[256,256]**，激活函数均为 LeakyReLU，分别输出三维高斯动作均值和状态价值。
+各卷积步长为 1、无填充，后接 LeakyReLU。Actor 与 Critic 分别持有 `8→192` 的机体状态线性层：Actor 将深度图与状态特征相加；Critic（`tutorial_cnn_v2`）额外接收 8 维特权标量 `critic_state`（依次为剩余起点归一化 TOA `T_cur/T_start`、全局归一化 TOA `T_cur/T_max`、机体系下 TOA 最优下降方向 `(gx, gy)`、归一化障碍净空、以及按场地边长归一化的未截断机体系目标 `(dx, dy)` 与距离），经两层线性投影后，与深度图、机体状态、局部 TOA 特征拼接再经 `LayerNorm + Linear + LeakyReLU` 融合为 **192 维**（旧 `tutorial_cnn_v1` checkpoint 仍保留原三分支相加结构以便直接加载评估和导出）。融合输出直接送入各自的循环网络，默认 SRU-LSTM、隐藏维度 **256**、一层；没有额外循环前投影。循环后的 Actor MLP 为 **[512,512]**，Critic MLP 为 **[256,256]**，激活函数均为 LeakyReLU，分别输出三维高斯动作均值和状态价值。
 
-CNN、状态投影、循环网络与策略头均参与 PPO 更新。rollout buffer 保存原始 `camera`、`robot_state` 和 `critic_toa`；训练 minibatch 重新运行可训练 CNN，不缓存其特征。Actor 不读取 TOA，部署仅需深度图和机体状态。`feature_dim` 默认 192，可独立于相机分辨率调整；Actor 的三次卷积要求深度图高宽至少为 6。
+CNN、状态投影、循环网络与策略头均参与 PPO 更新。rollout buffer 保存原始 `camera`、`robot_state`、`critic_toa` 和 `critic_state`；训练 minibatch 重新运行可训练 CNN，不缓存其特征。Actor 不读取任何 `critic_*` 特权信息，部署仅需深度图和机体状态。`feature_dim` 默认 192，可独立于相机分辨率调整；Actor 的三次卷积要求深度图高宽至少为 6。
 
 为限制大 minibatch 的显存峰值，三个 CNN 均按 `network.cnn_chunk_size` 分块处理图像（默认 128 张），更新时默认启用 `network.cnn_gradient_checkpointing`：反向传播重算各块的卷积激活，以增加计算换取显存。此设置保持网络结构、PPO batch size 和每次更新的梯度语义；仅分块而不重算，仍会保留整个 minibatch 的激活。采样和评估无需梯度时只分块，不重算。旧 `tutorial_cnn_v1` checkpoint 缺少这两个字段时采用上述默认值，权重仍可直接加载。
 
 此次只恢复网络结构，深度观测仍保留当前米制语义：相机原图先做非有限值清理及 4×4 最小池化，再将量程外读数置 0，默认得到 48×64 深度图。奖励与 PPO 的 KL 自适应学习率设置保留。
 
-新 checkpoint 的 `network.architecture` 为 `tutorial_cnn_v1`，导出版本为 **4**。旧 RegNet、带循环前投影或早期 CNN checkpoint 缺少当前结构标记，不能直接恢复、评估或导出；需要使用对应历史代码或重新训练，避免混用网络与输入语义。
+新 checkpoint 的 `network.architecture` 默认为 `tutorial_cnn_v2`（加 `--symmetric-critic` 时为 `tutorial_cnn_sym_v1`，Critic 与 Actor 共用相同的三层深度图 CNN、`8→192` 状态投影与 `[512,512]` MLP 结构且不读取特权观测；同时向后兼容 `tutorial_cnn_v1` 历史 checkpoint 的恢复、评估与导出），导出版本为 **4**。旧 RegNet、带循环前投影或早期 CNN checkpoint 缺少受支持的结构标记，不能直接恢复、评估或导出；需要使用对应历史代码或重新训练，避免混用网络与输入语义。
 
 Lee 控制器在机体系力矩中加入 `Ω × (JΩ)`，补偿刚体方程的陀螺耦合。接触历史检测及控制器修复会改变旧 checkpoint 的仿真轨迹和结局；与修复前的评估结果比较时，请同时记录代码版本。
 
@@ -505,7 +518,7 @@ python scripts/export_actor.py \
 
 输出为项目定义的 PyTorch 权重与配置字典，不是 TorchScript 或 ONNX，也不是 `play.py` 接受的完整训练 checkpoint。
 
-导出产物的 `version` 为 4，`network` 段记录当前网络配置，`observation` 段记录深度量程、分辨率和动作边界。部署侧输入 `camera` 仍为**米制深度**（0 表示无效）；`actor` 段包含 `actor_encoder.camera.*`、状态投影、循环网络、MLP 与动作头权重，不包含 Critic 或历史 RegNet 编码器。
+导出产物的 `version` 为 4，`network` 段记录当前网络配置，`observation` 段记录深度量程、分辨率、目标相对位置截断上限（`relative_goal_clip`）和动作边界。部署侧输入 `camera` 仍为**米制深度**（0 表示无效）；`actor` 段包含 `actor_encoder.camera.*`、状态投影、循环网络、MLP 与动作头权重，不包含 Critic 或历史 RegNet 编码器。
 
 ## 8. 验证与第三方来源
 

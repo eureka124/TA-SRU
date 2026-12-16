@@ -37,6 +37,9 @@ def training_env_config(saved: dict | None, overrides: dict) -> EnvConfig:
     values.pop("contact_penalty_ramp_fraction", None)
     # 旧 checkpoint 记录过相机水平视场角，该字段从未被相机读取，已从配置中删除。
     values.pop("camera_horizontal_fov", None)
+    # 历史 checkpoint 训练时目标相对位置观测硬编码截断在 ±5 m，恢复时保持一致。
+    if saved is not None:
+        values.setdefault("relative_goal_clip", 5.0)
     for key, value in overrides.items():
         if value is None:
             continue
@@ -54,6 +57,8 @@ def validate_resume_config(saved: dict, current: EnvConfig) -> None:
     saved = normalize_seed_config(saved)
     # 旧训练阈值统一迁移到当前固定阈值，其他参数仍严格校验。
     saved["collision_force_threshold"] = 0.1
+    # 历史 checkpoint 缺少 relative_goal_clip 时按旧版硬编码 5.0 m 比对。
+    saved.setdefault("relative_goal_clip", 5.0)
     defaults = asdict(EnvConfig())
     for key, value in asdict(current).items():
         if key in RUNTIME_FIELDS:

@@ -50,7 +50,10 @@ def export_actor(checkpoint_path, output_path):
         "version": ARTIFACT_VERSION,
         "algorithm": algorithm,
         "network": asdict(network),
-        "observation": {key: config["env"][key] for key in ENV_KEYS},
+        "observation": {
+            **{key: config["env"][key] for key in ENV_KEYS},
+            "relative_goal_clip": config["env"].get("relative_goal_clip", 5.0),
+        },
         "actor": {
             key: value.cpu()
             for key, value in model.state_dict().items()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import pickle
 import tempfile
 import warnings
 from collections import deque
@@ -14,6 +15,11 @@ from zipfile import BadZipFile
 
 import numpy as np
 import skfmm
+
+try:
+    from scipy.ndimage import label as _ndimage_label
+except ImportError:  # pragma: no cover - 仅在未安装 scipy 的精简环境回退
+    _ndimage_label = None
 
 from ta_sru.config import EnvConfig
 from ta_sru.envs.maze import (
@@ -26,6 +32,7 @@ from ta_sru.envs.maze import (
 from ta_sru.envs.primitives import footprint_sdf
 
 TOA_VERSION = "fmm-point-zero-v1"
+BANK_CACHE_VERSION = "toa-bank-v1"
 
 
 def coordinates(config: EnvConfig) -> np.ndarray:
@@ -48,6 +55,9 @@ def obstacle_clearance(config: EnvConfig, maze: MazeDefinition) -> np.ndarray:
 
 def components(free: np.ndarray) -> np.ndarray:
     """四连通分量避免对角穿墙，外圈由边界墙封闭。"""
+    if _ndimage_label is not None:
+        labeled, _ = _ndimage_label(free)
+        return labeled.astype(np.int32, copy=False) - np.int32(1)
     labels = np.full(free.shape, -1, dtype=np.int32)
     component = 0
     height, width = free.shape
@@ -242,6 +252,8 @@ class ToaBank:
     # 每张地图一个外围起点候选池，不随目标重复存储。
     starts: list[np.ndarray]
     manifest: dict
+    # 每张地图一份障碍物净空场（与 TOA 同栅格），供 Critic 特权标量采样，不随目标重复存储。
+    clearances: np.ndarray | None = None
 
     def sample(
         self, config: EnvConfig, env_id: int, episode_id: int, map_id: int | None = None
@@ -269,10 +281,143 @@ class ToaBank:
         )
 
 
+def bank_cache_key(config: EnvConfig) -> str:
+    """整池（地图、净空场、起终点与 TOA）缓存键，只包含决定场景几何与 TOA 的字段。"""
+    return digest(
+        {
+            "bank_version": BANK_CACHE_VERSION,
+            "scene_version": scene_version(config.scene_type),
+            "generator": GENERATOR_VERSIONS[config.scene_type],
+            "toa_version": TOA_VERSION,
+            "solver": skfmm.__version__,
+            "scene_type": config.scene_type,
+            "seed": config.seed,
+            "map_split": config.map_split,
+            "train_map_count": config.train_map_count,
+            "eval_map_count": config.eval_map_count,
+            "goals_per_map": config.goals_per_map,
+            "maze_size": config.maze_size,
+            "maze_cell_size": config.maze_cell_size,
+            "maze_wall_removal_probability": config.maze_wall_removal_probability,
+            "arena_size": config.arena_size,
+            "cylinder_count": config.cylinder_count,
+            "cylinder_radius": config.cylinder_radius,
+            "u_shape_count": config.u_shape_count,
+            "u_shape_arm_length": config.u_shape_arm_length,
+            "u_shape_arm_thickness": config.u_shape_arm_thickness,
+            "u_shape_opening": config.u_shape_opening,
+            "u_shape_opening_range": (
+                list(config.u_shape_opening_range)
+                if config.u_shape_opening_range is not None
+                else None
+            ),
+            "u_shape_arm_length_range": (
+                list(config.u_shape_arm_length_range)
+                if config.u_shape_arm_length_range is not None
+                else None
+            ),
+            "u_shape_arm_thickness_range": (
+                list(config.u_shape_arm_thickness_range)
+                if config.u_shape_arm_thickness_range is not None
+                else None
+            ),
+            "u_shape_arm_angle_jitter_deg": config.u_shape_arm_angle_jitter_deg,
+            "u_shape_yaw_jitter_deg": config.u_shape_yaw_jitter_deg,
+            "obstacle_min_separation": config.obstacle_min_separation,
+            "arena_height": config.arena_height,
+            "drone_radius": config.drone_radius,
+            "safety_margin": config.safety_margin,
+            "spawn_margin": config.spawn_margin,
+            "min_start_goal_distance": config.min_start_goal_distance,
+            "toa_resolution": config.toa_resolution,
+            "toa_safe_distance": config.toa_safe_distance,
+            "toa_slow_speed": config.toa_slow_speed,
+            "goal_threshold": config.goal_threshold,
+        }
+    )
+
+
+def _bank_cache_path(config: EnvConfig, key: str) -> Path | None:
+    if not config.toa_cache_dir:
+        return None
+    return Path(config.toa_cache_dir).expanduser() / "banks" / f"{key}.pkl"
+
+
+def _load_cached_bank(path: Path | None, key: str) -> ToaBank | None:
+    if path is None or not path.is_file():
+        return None
+    try:
+        with path.open("rb") as stream:
+            payload = pickle.load(stream)
+        if (
+            isinstance(payload, dict)
+            and payload.get("key") == key
+            and isinstance(payload.get("bank"), ToaBank)
+        ):
+            bank = payload["bank"]
+            checksum = hashlib.sha256(bank.values.tobytes()).hexdigest()
+            if payload.get("checksum") == checksum:
+                return bank
+    except (OSError, EOFError, ValueError, KeyError, AttributeError, pickle.UnpicklingError):
+        pass
+    return None
+
+
+def _save_cached_bank(path: Path | None, key: str, bank: ToaBank) -> None:
+    if path is None:
+        return
+    temporary = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "key": key,
+            "checksum": hashlib.sha256(bank.values.tobytes()).hexdigest(),
+            "bank": bank,
+        }
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, suffix=".pkl", delete=False
+        ) as stream:
+            temporary = Path(stream.name)
+            pickle.dump(payload, stream, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(temporary, path)
+    except OSError as exc:
+        warnings.warn(f"ToaBank 整池磁盘缓存不可写，跳过保存：{exc}", stacklevel=2)
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _print_bank_summary(config: EnvConfig, bank: ToaBank, *, cached: bool) -> None:
+    byte_count = (
+        bank.values.nbytes
+        + bank.goals.nbytes
+        + (bank.clearances.nbytes if bank.clearances is not None else 0)
+        + sum(v.nbytes for v in bank.starts)
+    )
+    finite = bank.values[np.isfinite(bank.values)]
+    source = "（命中整池缓存）" if cached else ""
+    print(
+        f"[DFS] {config.map_split}: {len(bank.maps)} 张地图 × {config.goals_per_map} 目标{source}; "
+        f"TOA {bank.values.nbytes / 2**20:.2f} MiB; CPU 池 {byte_count / 2**20:.2f} MiB; "
+        f"有效 TOA P50/P95/max={np.percentile(finite, [50, 95, 100]).round(2).tolist()}"
+    )
+
+
 def build_toa_bank(config: EnvConfig) -> ToaBank:
+    config.validate()
+    bkey = bank_cache_key(config)
+    bpath = _bank_cache_path(config, bkey)
+    cached_bank = _load_cached_bank(bpath, bkey)
+    if cached_bank is not None:
+        _print_bank_summary(config, cached_bank, cached=True)
+        return cached_bank
+
     pools = build_map_pools(config)
     metadata = {}
-    values, goals_xy, starts = [], [], []
+    values, goals_xy, starts, clearances = [], [], [], []
     coords = coordinates(config)
     for split, maps in pools.items():
         records = []
@@ -310,6 +455,7 @@ def build_toa_bank(config: EnvConfig) -> ToaBank:
                 values.append(toa)
                 goals_xy.append(coords[goal[::-1]])
             starts.append(candidates[eligible_start].astype(np.int32))
+            clearances.append(clearance.astype(np.float32, copy=False))
         metadata[split] = records
     manifest = {
         "scene_version": scene_version(config.scene_type),
@@ -363,20 +509,25 @@ def build_toa_bank(config: EnvConfig) -> ToaBank:
                 "opening_direction": "uniform_random_per_map",
             },
         }
+        # 仅在启用尺寸随机化时追加区间字段，保持固定尺寸 v5 清单逐字段一致。
+        for field_name, manifest_key in (
+            ("u_shape_opening_range", "opening_range"),
+            ("u_shape_arm_length_range", "arm_length_range"),
+            ("u_shape_arm_thickness_range", "arm_thickness_range"),
+        ):
+            bounds = getattr(config, field_name)
+            if bounds is not None:
+                manifest["obstacle_field"]["u_shapes"][manifest_key] = list(bounds)
     bank = ToaBank(
         pools[config.map_split],
         np.asarray(goals_xy, dtype=np.float32),
         np.stack(values),
         starts,
         manifest,
+        np.stack(clearances),
     )
-    byte_count = bank.values.nbytes + bank.goals.nbytes + sum(v.nbytes for v in starts)
-    finite = bank.values[np.isfinite(bank.values)]
-    print(
-        f"[DFS] {config.map_split}: {len(bank.maps)} 张地图 × {config.goals_per_map} 目标; "
-        f"TOA {bank.values.nbytes / 2**20:.2f} MiB; CPU 池 {byte_count / 2**20:.2f} MiB; "
-        f"有效 TOA P50/P95/max={np.percentile(finite, [50, 95, 100]).round(2).tolist()}"
-    )
+    _save_cached_bank(bpath, bkey, bank)
+    _print_bank_summary(config, bank, cached=False)
     return bank
 
 

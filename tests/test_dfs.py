@@ -1,5 +1,6 @@
 """DFS 几何、可达采样、缓存和奖励语义的独立 CPU 验证。"""
 
+import math
 import unittest
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -25,7 +26,11 @@ from ta_sru.envs.toa import (
     components,
     obstacle_clearance,
 )
-from ta_sru.envs.toa_sampling import normalized_progress, sample_toa
+from ta_sru.envs.toa_sampling import (
+    compute_critic_privileged_state,
+    normalized_progress,
+    sample_toa,
+)
 from ta_sru.evaluation import (
     EvaluationStats,
     MapQuotaScheduler,
@@ -273,6 +278,64 @@ class DfsTests(unittest.TestCase):
             0.1,
         )
 
+    def test_critic_privileged_state_encodes_global_toa_gradient_and_clearance(self):
+        # 构造线性 TOA 场 T(x, y) = 20 - x（越往 +x 越靠近目标），净空场为常数 1.0 m。
+        xs = torch.linspace(-5.0, 5.0, 21)
+        ys = torch.linspace(-5.0, 5.0, 21)
+        grid_x, _ = torch.meshgrid(xs, ys, indexing="xy")
+        toa_maps = (20.0 - grid_x).unsqueeze(0)
+        clearance_maps = torch.full_like(toa_maps, 1.0)
+        # 两个环境：env0 朝 +x（yaw=0），env1 朝 +y（yaw=pi/2），因此 +x 方向在 env1 机体系下为 -y。
+        state = compute_critic_privileged_state(
+            toa_maps=toa_maps,
+            toa_map_ids=torch.tensor([0, 0]),
+            clearance_maps=clearance_maps,
+            map_ids=torch.tensor([0, 0]),
+            local_position=torch.tensor([[0.0, 0.0], [0.0, 0.0]]),
+            yaw=torch.tensor([0.0, math.pi / 2]),
+            relative_goal_xy=torch.tensor([[10.0, 0.0], [0.0, -10.0]]),
+            episode_start_toa=torch.tensor([40.0, 20.0]),
+            toa_normalization_max=100.0,
+            arena_half_extent=5.0,
+            toa_safe_distance=2.0,
+            toa_slow_speed=0.2,
+            toa_spacing=0.5,
+        )
+        self.assertEqual(tuple(state.shape), (2, 8))
+        self.assertTrue(torch.isfinite(state).all())
+        # T_cur = 20.0：剩余比例 0.5 / 1.0，全局归一化 0.2。
+        torch.testing.assert_close(state[:, 0], torch.tensor([0.5, 1.0]))
+        torch.testing.assert_close(state[:, 1], torch.tensor([0.2, 0.2]))
+        # 机体系最优下降方向：env0 为 (+1, 0)，env1 为 (0, -1)。
+        torch.testing.assert_close(
+            state[:, 2:4], torch.tensor([[1.0, 0.0], [0.0, -1.0]]), atol=1e-5, rtol=0
+        )
+        # 净空 1.0 / 2.0 = 0.5；未截断目标归一化到场地边长 10.0 m。
+        torch.testing.assert_close(state[:, 4], torch.tensor([0.5, 0.5]))
+        torch.testing.assert_close(
+            state[:, 5:8], torch.tensor([[1.0, 0.0, 1.0], [0.0, -1.0, 1.0]])
+        )
+
+        # 全墙/越界退化情况下仍输出有限值且梯度置零。
+        blocked_state = compute_critic_privileged_state(
+            toa_maps=torch.full((1, 5, 5), torch.inf),
+            toa_map_ids=torch.tensor([0]),
+            clearance_maps=torch.full((1, 5, 5), -0.5),
+            map_ids=torch.tensor([0]),
+            local_position=torch.tensor([[0.0, 0.0]]),
+            yaw=torch.tensor([0.0]),
+            relative_goal_xy=torch.tensor([[3.0, 4.0]]),
+            episode_start_toa=torch.tensor([10.0]),
+            toa_normalization_max=50.0,
+            arena_half_extent=5.0,
+            toa_safe_distance=2.0,
+            toa_slow_speed=0.2,
+            toa_spacing=0.5,
+        )
+        self.assertTrue(torch.isfinite(blocked_state).all())
+        torch.testing.assert_close(blocked_state[0, :4], torch.tensor([2.0, 1.0, 0.0, 0.0]))
+        self.assertAlmostEqual(blocked_state[0, 4].item(), -0.25, places=5)
+
     def test_resume_ignores_removed_threshold_curriculum_field(self):
         saved = asdict(self.config(collision_force_threshold=12.0))
         saved["minimum_contact_force_threshold"] = 0.1
@@ -321,6 +384,36 @@ class DfsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             require_scene_checkpoint({"config": {}})
         require_scene_checkpoint({"scene_manifest": {"scene_version": SCENE_VERSION}})
+
+    def test_toa_bank_disk_cache_skips_regeneration_and_repairs_corruption(self):
+        with TemporaryDirectory() as folder:
+            config = self.config(toa_cache_dir=folder)
+            first = build_toa_bank(config)
+            bank_files = list((Path(folder) / "banks").glob("*.pkl"))
+            self.assertEqual(len(bank_files), 1)
+
+            # 同种子且场景参数不变（即使修改 num_envs / 奖励权重），直接命中整池缓存不重新生成地图。
+            with patch(
+                "ta_sru.envs.toa.build_map_pools",
+                side_effect=AssertionError("命中整池缓存时不应重新生成地图"),
+            ):
+                second = build_toa_bank(
+                    replace(config, num_envs=4096, goal_reached_weight=9.0)
+                )
+            np.testing.assert_array_equal(first.values, second.values)
+            np.testing.assert_array_equal(first.goals, second.goals)
+            np.testing.assert_array_equal(first.clearances, second.clearances)
+            self.assertEqual(first.manifest, second.manifest)
+            self.assertEqual(
+                [m.content_hash for m in first.maps],
+                [m.content_hash for m in second.maps],
+            )
+
+            # 整池缓存文件损坏时自动重建并恢复一致结果。
+            bank_files[0].write_bytes(b"corrupted-bank-cache")
+            repaired = build_toa_bank(config)
+            np.testing.assert_array_equal(first.values, repaired.values)
+            self.assertEqual(first.manifest, repaired.manifest)
 
 
 if __name__ == "__main__":

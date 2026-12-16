@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import pairwise
 
@@ -114,12 +115,13 @@ class CpuRolloutBuffer:
         self.episode_starts[index] = episode_start
         self.values[index] = value
         self.log_probabilities[index] = log_probability
-        actor_hidden, actor_cell = recurrent_state.actor
-        critic_hidden, critic_cell = recurrent_state.critic
-        self.actor_hidden[index] = actor_hidden.detach().cpu().numpy()
-        self.actor_cell[index] = actor_cell.detach().cpu().numpy()
-        self.critic_hidden[index] = critic_hidden.detach().cpu().numpy()
-        self.critic_cell[index] = critic_cell.detach().cpu().numpy()
+        if self.actor_hidden.size:
+            actor_hidden, actor_cell = recurrent_state.actor
+            critic_hidden, critic_cell = recurrent_state.critic
+            self.actor_hidden[index] = actor_hidden.detach().cpu().numpy()
+            self.actor_cell[index] = actor_cell.detach().cpu().numpy()
+            self.critic_hidden[index] = critic_hidden.detach().cpu().numpy()
+            self.critic_cell[index] = critic_cell.detach().cpu().numpy()
         self.position += 1
 
     def compute_returns_and_advantages(
@@ -246,6 +248,11 @@ class CpuRolloutBuffer:
             recurrent_state=state,
         )
 
+    @contextmanager
+    def stage_for_update(self, device: torch.device | str) -> Iterator[None]:
+        """更新阶段的可选设备暂存钩子；基类保持零额外显存占用。"""
+        yield
+
     @property
     def memory_bytes(self) -> int:
         arrays = [
@@ -270,6 +277,9 @@ class CpuRolloutBuffer:
 class CpuFeedForwardBuffer(CpuRolloutBuffer):
     """普通 PPO 按 transition 随机采样；循环状态数组大小为零。"""
 
+    # GPU 暂存除 buffer 本体外额外预留的显存安全余量（避免挤压前向/反向激活与 PhysX）。
+    _GPU_STAGE_HEADROOM_BYTES = 6 * 1024**3
+
     def __init__(
         self,
         rollout_steps,
@@ -283,7 +293,162 @@ class CpuFeedForwardBuffer(CpuRolloutBuffer):
         super().__init__(
             rollout_steps, num_envs, observation_example, 0, 0, gamma, gae_lambda
         )
+        self._staged: dict[str, object] | None = None
+        self._staged_device: torch.device | None = None
+
+    def _can_stage_on_cuda(self, device: torch.device) -> bool:
+        if device.type != "cuda" or not torch.cuda.is_available():
+            return False
+        free_bytes, _ = torch.cuda.mem_get_info(device)
+        required = max(
+            int(self.memory_bytes * 2.0),
+            self.memory_bytes + self._GPU_STAGE_HEADROOM_BYTES,
+        )
+        return free_bytes >= required
+
+    @contextmanager
+    def stage_for_update(self, device: torch.device | str) -> Iterator[None]:
+        """显存充足时将整轮平铺数据一次性暂存到 GPU，多 epoch 直接在 HBM 切片，低显存自动回退 CPU。"""
+        target = torch.device(device)
+        staged = False
+        if self.full and self._can_stage_on_cuda(target):
+            total = self.rollout_steps * self.num_envs
+            try:
+                self._staged = {
+                    "observations": {
+                        key: torch.from_numpy(
+                            value.reshape(total, *value.shape[2:])
+                        ).to(target)
+                        for key, value in self.observations.items()
+                    },
+                    "actions": torch.from_numpy(
+                        self.actions.reshape(total, *self.actions.shape[2:])
+                    ).to(target),
+                    "values": torch.from_numpy(self.values.reshape(total)).to(target),
+                    "log_probabilities": torch.from_numpy(
+                        self.log_probabilities.reshape(total)
+                    ).to(target),
+                    "action_means": torch.from_numpy(
+                        self.action_means.reshape(total, *self.action_means.shape[2:])
+                    ).to(target),
+                    "action_stds": torch.from_numpy(
+                        self.action_stds.reshape(total, *self.action_stds.shape[2:])
+                    ).to(target),
+                    "advantages": torch.from_numpy(self.advantages.reshape(total)).to(
+                        target
+                    ),
+                    "returns": torch.from_numpy(self.returns.reshape(total)).to(target),
+                    "episode_starts": torch.from_numpy(
+                        self.episode_starts.reshape(total)
+                    ).to(target),
+                }
+                self._staged_device = target
+                staged = True
+            except torch.cuda.OutOfMemoryError:
+                self._staged = None
+                self._staged_device = None
+                torch.cuda.empty_cache()
+        try:
+            yield
+        finally:
+            if staged or self._staged is not None:
+                self._staged = None
+                self._staged_device = None
+                if target.type == "cuda" and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
     def iterate_batches(self, batch_size, sequence_length, device, rng):
-        # 单步序列使所有 transition 独立洗牌，无填充、无跨步记忆。
-        yield from super().iterate_batches(batch_size, 1, device, rng)
+        # 向量化随机切片：避免逐 transition 构造 Python 对象与逐帧拷贝，数学语义与
+        # sequence_length=1 的独立洗牌完全等价。
+        if not self.full:
+            raise RuntimeError("必须先填满 rollout buffer")
+        total = self.rollout_steps * self.num_envs
+        order = rng.permutation(total)
+        target = torch.device(device)
+
+        if self._staged is not None and self._staged_device == target:
+            staged = self._staged
+            staged_obs: dict[str, torch.Tensor] = staged["observations"]  # type: ignore[assignment]
+            staged_actions: torch.Tensor = staged["actions"]  # type: ignore[assignment]
+            staged_values: torch.Tensor = staged["values"]  # type: ignore[assignment]
+            staged_log_probs: torch.Tensor = staged["log_probabilities"]  # type: ignore[assignment]
+            staged_means: torch.Tensor = staged["action_means"]  # type: ignore[assignment]
+            staged_stds: torch.Tensor = staged["action_stds"]  # type: ignore[assignment]
+            staged_advantages: torch.Tensor = staged["advantages"]  # type: ignore[assignment]
+            staged_returns: torch.Tensor = staged["returns"]  # type: ignore[assignment]
+            staged_starts: torch.Tensor = staged["episode_starts"]  # type: ignore[assignment]
+            order_gpu = torch.from_numpy(order).to(device=target, dtype=torch.long)
+
+            for start in range(0, total, batch_size):
+                indices = order_gpu[start : start + batch_size]
+                count = int(indices.numel())
+                observations = {
+                    key: tensor.index_select(0, indices).unsqueeze(0)
+                    for key, tensor in staged_obs.items()
+                }
+                empty = torch.empty((0, count, 0), dtype=torch.float32, device=target)
+                state = RecurrentState(actor=(empty, empty), critic=(empty, empty))
+                yield SequenceBatch(
+                    observations=observations,
+                    actions=staged_actions.index_select(0, indices).unsqueeze(0),
+                    old_values=staged_values.index_select(0, indices).unsqueeze(0),
+                    old_log_probabilities=staged_log_probs.index_select(
+                        0, indices
+                    ).unsqueeze(0),
+                    old_action_means=staged_means.index_select(0, indices).unsqueeze(0),
+                    old_action_stds=staged_stds.index_select(0, indices).unsqueeze(0),
+                    advantages=staged_advantages.index_select(0, indices).unsqueeze(0),
+                    returns=staged_returns.index_select(0, indices).unsqueeze(0),
+                    episode_starts=staged_starts.index_select(0, indices).unsqueeze(0),
+                    mask=torch.ones((1, count), dtype=torch.bool, device=target),
+                    recurrent_state=state,
+                )
+            return
+
+        flat_obs = {
+            key: value.reshape(total, *value.shape[2:])
+            for key, value in self.observations.items()
+        }
+        flat_actions = self.actions.reshape(total, *self.actions.shape[2:])
+        flat_values = self.values.reshape(total)
+        flat_log_probs = self.log_probabilities.reshape(total)
+        flat_means = self.action_means.reshape(total, *self.action_means.shape[2:])
+        flat_stds = self.action_stds.reshape(total, *self.action_stds.shape[2:])
+        flat_advantages = self.advantages.reshape(total)
+        flat_returns = self.returns.reshape(total)
+        flat_starts = self.episode_starts.reshape(total)
+
+        for start in range(0, total, batch_size):
+            indices = order[start : start + batch_size]
+            count = len(indices)
+            observations = {
+                key: torch.from_numpy(array[indices]).to(target).unsqueeze(0)
+                for key, array in flat_obs.items()
+            }
+            empty = torch.empty((0, count, 0), dtype=torch.float32, device=target)
+            state = RecurrentState(actor=(empty, empty), critic=(empty, empty))
+            yield SequenceBatch(
+                observations=observations,
+                actions=torch.from_numpy(flat_actions[indices]).to(target).unsqueeze(0),
+                old_values=torch.from_numpy(flat_values[indices])
+                .to(target)
+                .unsqueeze(0),
+                old_log_probabilities=torch.from_numpy(flat_log_probs[indices])
+                .to(target)
+                .unsqueeze(0),
+                old_action_means=torch.from_numpy(flat_means[indices])
+                .to(target)
+                .unsqueeze(0),
+                old_action_stds=torch.from_numpy(flat_stds[indices])
+                .to(target)
+                .unsqueeze(0),
+                advantages=torch.from_numpy(flat_advantages[indices])
+                .to(target)
+                .unsqueeze(0),
+                returns=torch.from_numpy(flat_returns[indices]).to(target).unsqueeze(0),
+                episode_starts=torch.from_numpy(flat_starts[indices])
+                .to(target)
+                .unsqueeze(0),
+                mask=torch.ones((1, count), dtype=torch.bool, device=target),
+                recurrent_state=state,
+            )

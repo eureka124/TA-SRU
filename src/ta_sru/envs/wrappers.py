@@ -1,7 +1,7 @@
 """Isaac Lab 与本项目训练器之间的轻量 wrapper。
 
 这里没有继承或导入 SB3 wrapper。Isaac Lab 环境本身会在 ``step`` 内自动重置，本类
-负责动作边界、冻结深度编码、设备转换、终止信息和 NumPy 接口。
+负责动作边界、可选观测变换、设备转换、终止信息和 NumPy 接口。
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ class IsaacLabWrapper:
         self.observation_transform: Callable | None = None
 
     def set_observation_transform(self, transform: Callable) -> None:
-        """在原始 GPU 观测传回 CPU 前执行冻结编码，避免图像往返拷贝。"""
+        """在原始 GPU 观测传回 CPU 前执行可选观测变换（如历史冻结编码），避免图像往返拷贝。"""
 
         self.observation_transform = transform
 

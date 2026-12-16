@@ -50,6 +50,7 @@ class DepthEncoderTests(unittest.TestCase):
             "camera": torch.rand(2, 1, 12, 16),
             "robot_state": torch.rand(2, 8),
             "critic_toa": torch.rand(2, 1, 16, 16),
+            "critic_state": torch.rand(2, 8),
         }
         self.assertEqual(model.actor_encoder(observation).shape, (2, 192))
         self.assertEqual(model.critic_encoder(observation).shape, (2, 192))
@@ -107,6 +108,7 @@ class DepthEncoderTests(unittest.TestCase):
                 "camera": torch.full((2, 1, 2, 2), value),
                 "robot_state": torch.zeros(2, 8),
                 "critic_toa": torch.zeros(2, 1, 16, 16),
+                "critic_state": torch.zeros(2, 8),
             }
 
         raw = SimpleNamespace(

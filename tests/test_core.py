@@ -32,6 +32,7 @@ def _observation(num_envs: int) -> dict[str, np.ndarray]:
         ).copy(),
         "robot_state": np.zeros((num_envs, 8), dtype=np.float32),
         "critic_toa": np.zeros((num_envs, 1, 16, 16), dtype=np.float32),
+        "critic_state": np.zeros((num_envs, 8), dtype=np.float32),
     }
 
 
@@ -112,23 +113,95 @@ class ModelTests(unittest.TestCase):
             "camera": torch.randn(2, 1, 12, 16),
             "robot_state": torch.randn(2, 8),
             "critic_toa": torch.randn(2, 1, 16, 16),
+            "critic_state": torch.randn(2, 8),
         }
-        changed = dict(observation)
-        changed["critic_toa"] = observation["critic_toa"] + 10.0
+        changed_toa = dict(observation)
+        changed_toa["critic_toa"] = observation["critic_toa"] + 10.0
+        changed_state = dict(observation)
+        changed_state["critic_state"] = observation["critic_state"] + 10.0
         state = model.initial_state(2)
         starts = torch.zeros(2, dtype=torch.bool)
         # 比较 Actor 的完整前向，比只比较编码器输出更强：深度图不经过 TOA，
-        # 而特权观测一旦泄漏进 Actor 的任何一层都会让动作发生变化。
-        torch.testing.assert_close(
-            model.act_actor(observation, state, starts)[0],
-            model.act_actor(changed, state, starts)[0],
-        )
-        self.assertFalse(
-            torch.allclose(
-                model.critic_encoder(observation),
-                model.critic_encoder(changed),
+        # 而特权观测（critic_toa 与 critic_state）一旦泄漏进 Actor 都会让动作变化。
+        for changed in (changed_toa, changed_state):
+            torch.testing.assert_close(
+                model.act_actor(observation, state, starts)[0],
+                model.act_actor(changed, state, starts)[0],
+            )
+            self.assertFalse(
+                torch.allclose(
+                    model.critic_encoder(observation),
+                    model.critic_encoder(changed),
+                )
+            )
+
+    def test_legacy_tutorial_cnn_v1_ignores_critic_state(self) -> None:
+        torch.manual_seed(2)
+        model = AsymmetricRecurrentActorCritic(
+            NetworkConfig(
+                architecture="tutorial_cnn_v1",
+                feature_dim=64,
+                recurrent_hidden_size=8,
+                actor_hidden_sizes=(8,),
+                critic_hidden_sizes=(8,),
             )
         )
+        observation = {
+            "camera": torch.randn(2, 1, 12, 16),
+            "robot_state": torch.randn(2, 8),
+            "critic_toa": torch.randn(2, 1, 16, 16),
+        }
+        with_state = {**observation, "critic_state": torch.randn(2, 8)}
+        torch.testing.assert_close(
+            model.critic_encoder(observation),
+            model.critic_encoder(with_state),
+        )
+
+    def test_symmetric_critic_matches_actor_architecture_and_ignores_privileged(
+        self,
+    ) -> None:
+        torch.manual_seed(4)
+        config = NetworkConfig(
+            architecture="tutorial_cnn_sym_v1",
+            recurrent_type="none",
+            feature_dim=192,
+            actor_hidden_sizes=(512, 512),
+            critic_hidden_sizes=(512, 512),
+        )
+        model = AsymmetricRecurrentActorCritic(config)
+        # 编码器与 MLP 结构必须与 Actor 完全一致，但权重各自独立。
+        self.assertEqual(type(model.critic_encoder), type(model.actor_encoder))
+        self.assertEqual(
+            [tuple(p.shape) for p in model.critic_encoder.parameters()],
+            [tuple(p.shape) for p in model.actor_encoder.parameters()],
+        )
+        self.assertEqual(
+            [tuple(p.shape) for p in model.critic_mlp.parameters()],
+            [tuple(p.shape) for p in model.actor_mlp.parameters()],
+        )
+        self.assertNotEqual(
+            model.actor_encoder.camera.convolution[0].weight.data_ptr(),
+            model.critic_encoder.camera.convolution[0].weight.data_ptr(),
+        )
+        # 即使完全不提供特权观测，或大幅篡改特权观测，Critic 输出都保持一致。
+        base_obs = {
+            "camera": torch.randn(2, 1, 12, 16),
+            "robot_state": torch.randn(2, 8),
+        }
+        with_priv = {
+            **base_obs,
+            "critic_toa": torch.randn(2, 1, 16, 16) * 50.0,
+            "critic_state": torch.randn(2, 8) * 50.0,
+        }
+        torch.testing.assert_close(
+            model.critic_encoder(base_obs), model.critic_encoder(with_priv)
+        )
+        with self.assertRaisesRegex(ValueError, "critic_hidden_sizes"):
+            NetworkConfig(
+                architecture="tutorial_cnn_sym_v1",
+                actor_hidden_sizes=(512, 512),
+                critic_hidden_sizes=(256, 256),
+            ).validate()
 
     def test_action_log_probability_round_trips(self) -> None:
         torch.manual_seed(3)
@@ -144,6 +217,7 @@ class ModelTests(unittest.TestCase):
             "camera": torch.randn(4, 1, 12, 16),
             "robot_state": torch.randn(4, 8),
             "critic_toa": torch.randn(4, 1, 16, 16),
+            "critic_state": torch.randn(4, 8),
         }
         starts = torch.zeros(4, dtype=torch.bool)
         state = model.initial_state(4)

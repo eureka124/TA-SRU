@@ -61,7 +61,6 @@ tests/*
 # Docker history
 .isaac-lab-docker-history
 
-*.sh
 record/
 records/
 runs/
@@ -82,3 +81,4 @@ debug/
 !scripts/check_dfs_scene.py
 !tests/test_training_logging.py
 !tests/test_wrench_compat.py
+!tests/test_d455_and_priv_critic.py

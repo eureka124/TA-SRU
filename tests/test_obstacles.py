@@ -463,6 +463,42 @@ class ObstacleFieldTests(unittest.TestCase):
                 self.config(arena_size=20.0, u_shape_arm_length=20.0), 3
             )
 
+    def test_randomized_u_shape_dimensions_respect_bounds_and_separation(self):
+        cfg = self.config(
+            arena_size=50.0,
+            cylinder_count=100,
+            cylinder_radius=0.5,
+            u_shape_count=5,
+            u_shape_opening_range=(2.4, 6.0),
+            u_shape_arm_length_range=(1.5, 4.5),
+            u_shape_arm_thickness_range=(0.2, 0.5),
+            obstacle_min_separation=1.2,
+        )
+        cfg.validate()
+        maze = generate_obstacle_field(cfg, seed=42, name="rand_u")
+        u_groups = [group for group in maze.obstacles if len(group) == 3]
+        self.assertEqual(len(u_groups), 5)
+        openings, arm_lengths, thicknesses = [], [], []
+        for back, arm_a, arm_b in u_groups:
+            thickness = back.size_x
+            opening = back.size_y - 2.0 * thickness
+            arm_length = arm_a.size_x - 0.5 * thickness
+            self.assertGreaterEqual(opening, 2.4 - 1e-6)
+            self.assertLessEqual(opening, 6.0 + 1e-6)
+            self.assertGreaterEqual(arm_length, 1.5 - 1e-6)
+            self.assertLessEqual(arm_length, 4.5 + 1e-6)
+            self.assertGreaterEqual(thickness, 0.2 - 1e-6)
+            self.assertLessEqual(thickness, 0.5 + 1e-6)
+            self.assertGreaterEqual(footprint_distance(arm_a, arm_b), 1.2 - 1e-6)
+            openings.append(opening)
+            arm_lengths.append(arm_length)
+            thicknesses.append(thickness)
+        self.assertGreater(len(set(round(v, 4) for v in openings)), 1)
+        self.assertGreater(len(set(round(v, 4) for v in arm_lengths)), 1)
+        self.assertGreater(len(set(round(v, 4) for v in thicknesses)), 1)
+        with self.assertRaisesRegex(ValueError, "u_shape_opening_range"):
+            self.config(u_shape_opening_range=(5.0, 2.0)).validate()
+
 
 def _outline_points(solid, spacing: float = 0.05) -> np.ndarray:
     """沿图元水平截面边界等距采样，用于独立复核表面间距。"""

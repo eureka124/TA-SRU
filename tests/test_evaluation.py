@@ -56,11 +56,12 @@ class EvaluationTests(unittest.TestCase):
                     "camera": torch.randn(2, 1, 12, 16),
                     "robot_state": torch.randn(2, 8),
                     "critic_toa": torch.randn(2, 1, 16, 16),
+                    "critic_state": torch.randn(2, 8),
                 }
                 actor_observation = {
                     key: value
                     for key, value in observation.items()
-                    if key != "critic_toa"
+                    if key not in ("critic_toa", "critic_state")
                 }
                 for starts in ([True, True], [False, False], [True, False]):
                     starts = torch.tensor(starts)
@@ -105,6 +106,22 @@ class EvaluationTests(unittest.TestCase):
         config = EnvConfig(**configure_evaluation(original))
         self.assertIn("camera_horizontal_fov", original)
         self.assertNotIn("camera_horizontal_fov", asdict(config))
+        # 旧 checkpoint 未记录 relative_goal_clip 时应保持历史 ±5 m 截断。
+        self.assertEqual(config.relative_goal_clip, 5.0)
+
+    def test_default_action_bounds_and_relative_goal_clip(self):
+        config = EnvConfig()
+        self.assertEqual(config.action_low[:2], (0.0, -2.0))
+        self.assertEqual(config.action_high[:2], (2.0, 2.0))
+        self.assertAlmostEqual(config.action_low[2], -1.0471975511965976)
+        self.assertAlmostEqual(config.action_high[2], 1.0471975511965976)
+        self.assertEqual(config.relative_goal_clip, 20.0)
+        new_eval = EnvConfig(
+            **configure_evaluation(
+                {"toa_normalization_max": 125.0, "relative_goal_clip": 20.0}
+            )
+        )
+        self.assertEqual(new_eval.relative_goal_clip, 20.0)
 
     def test_outcome_precedence(self):
         self.assertEqual(

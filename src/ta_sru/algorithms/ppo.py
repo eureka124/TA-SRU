@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import time
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -341,93 +342,99 @@ class RecurrentPPO:
             "clip_fraction": [],
         }
         optimizer_steps = 0
-        for _ in range(self.config.ppo.epochs):
-            for batch in self.buffer.iterate_batches(
-                self.config.ppo.batch_size,
-                self.config.ppo.recurrent_sequence_length,
-                self.device,
-                self.rng,
-            ):
-                mask = batch.mask
-                values, log_probability, entropy = self.policy.evaluate_sequences(
-                    batch.observations,
-                    batch.actions,
-                    batch.recurrent_state,
-                    batch.episode_starts,
-                )
-                advantages = batch.advantages
-                if self.config.ppo.normalize_advantage:
-                    valid_advantage = advantages[mask]
-                    advantages = (advantages - valid_advantage.mean()) / (
-                        valid_advantage.std(unbiased=False) + 1.0e-8
+        stage_for_update = getattr(self.buffer, "stage_for_update", None)
+        with (
+            stage_for_update(self.device)
+            if stage_for_update is not None
+            else nullcontext()
+        ):
+            for _ in range(self.config.ppo.epochs):
+                for batch in self.buffer.iterate_batches(
+                    self.config.ppo.batch_size,
+                    self.config.ppo.recurrent_sequence_length,
+                    self.device,
+                    self.rng,
+                ):
+                    mask = batch.mask
+                    values, log_probability, entropy = self.policy.evaluate_sequences(
+                        batch.observations,
+                        batch.actions,
+                        batch.recurrent_state,
+                        batch.episode_starts,
                     )
-
-                ratio = torch.exp(log_probability - batch.old_log_probabilities)
-                unclipped = advantages * ratio
-                clipped = advantages * ratio.clamp(
-                    1.0 - self.config.ppo.clip_range,
-                    1.0 + self.config.ppo.clip_range,
-                )
-                policy_loss = -torch.minimum(unclipped, clipped)[mask].mean()
-
-                if self.config.ppo.value_clip_range is None:
-                    predicted_values = values
-                else:
-                    predicted_values = batch.old_values + (
-                        values - batch.old_values
-                    ).clamp(
-                        -self.config.ppo.value_clip_range,
-                        self.config.ppo.value_clip_range,
-                    )
-                value_loss = ((batch.returns - predicted_values)[mask] ** 2).mean()
-                mean_entropy = entropy[mask].mean()
-                loss = (
-                    policy_loss
-                    + self.config.ppo.value_coefficient * value_loss
-                    - self.config.ppo.entropy_coefficient * mean_entropy
-                )
-
-                with torch.no_grad():
-                    # 只在有效位置计算，避免填充标准差为零造成除零；公式与参考一致。
-                    distribution = self.policy.action_distribution
-                    mu = distribution.mean[mask]
-                    sigma = distribution.stddev[mask]
-                    old_mu = batch.old_action_means[mask]
-                    old_sigma = batch.old_action_stds[mask]
-                    analytic_kl = (
-                        (
-                            torch.log(sigma / (old_sigma + 1.0e-7) + 1.0e-7)
-                            + (old_sigma.square() + (old_mu - mu).square())
-                            / (2.0 * sigma.square())
-                            - 0.5
+                    advantages = batch.advantages
+                    if self.config.ppo.normalize_advantage:
+                        valid_advantage = advantages[mask]
+                        advantages = (advantages - valid_advantage.mean()) / (
+                            valid_advantage.std(unbiased=False) + 1.0e-8
                         )
-                        .sum(dim=-1)
-                        .mean()
+
+                    ratio = torch.exp(log_probability - batch.old_log_probabilities)
+                    unclipped = advantages * ratio
+                    clipped = advantages * ratio.clamp(
+                        1.0 - self.config.ppo.clip_range,
+                        1.0 + self.config.ppo.clip_range,
                     )
-                    log_ratio = log_probability - batch.old_log_probabilities
-                    approximate_kl = (torch.exp(log_ratio) - 1.0 - log_ratio)[
-                        mask
-                    ].mean()
-                    clip_fraction = (
-                        (torch.abs(ratio - 1.0) > self.config.ppo.clip_range)[mask]
-                        .float()
-                        .mean()
+                    policy_loss = -torch.minimum(unclipped, clipped)[mask].mean()
+
+                    if self.config.ppo.value_clip_range is None:
+                        predicted_values = values
+                    else:
+                        predicted_values = batch.old_values + (
+                            values - batch.old_values
+                        ).clamp(
+                            -self.config.ppo.value_clip_range,
+                            self.config.ppo.value_clip_range,
+                        )
+                    value_loss = ((batch.returns - predicted_values)[mask] ** 2).mean()
+                    mean_entropy = entropy[mask].mean()
+                    loss = (
+                        policy_loss
+                        + self.config.ppo.value_coefficient * value_loss
+                        - self.config.ppo.entropy_coefficient * mean_entropy
                     )
-                self._adapt_learning_rate(float(analytic_kl))
-                metrics["loss"].append(float(loss.detach()))
-                metrics["policy_loss"].append(float(policy_loss.detach()))
-                metrics["value_loss"].append(float(value_loss.detach()))
-                metrics["entropy"].append(float(mean_entropy.detach()))
-                metrics["approx_kl"].append(float(approximate_kl))
-                metrics["analytic_kl"].append(float(analytic_kl))
-                metrics["clip_fraction"].append(float(clip_fraction))
-                self.optimizer.zero_grad(set_to_none=True)
-                loss.backward()
-                nn.utils.clip_grad_norm_(
-                    self.policy.parameters(), self.config.ppo.max_grad_norm
-                )
-                self.optimizer.step()
-                optimizer_steps += 1
+
+                    with torch.no_grad():
+                        # 只在有效位置计算，避免填充标准差为零造成除零；公式与参考一致。
+                        distribution = self.policy.action_distribution
+                        mu = distribution.mean[mask]
+                        sigma = distribution.stddev[mask]
+                        old_mu = batch.old_action_means[mask]
+                        old_sigma = batch.old_action_stds[mask]
+                        analytic_kl = (
+                            (
+                                torch.log(sigma / (old_sigma + 1.0e-7) + 1.0e-7)
+                                + (old_sigma.square() + (old_mu - mu).square())
+                                / (2.0 * sigma.square())
+                                - 0.5
+                            )
+                            .sum(dim=-1)
+                            .mean()
+                        )
+                        log_ratio = log_probability - batch.old_log_probabilities
+                        approximate_kl = (torch.exp(log_ratio) - 1.0 - log_ratio)[
+                            mask
+                        ].mean()
+                        clip_fraction = (
+                            (torch.abs(ratio - 1.0) > self.config.ppo.clip_range)[mask]
+                            .float()
+                            .mean()
+                        )
+                    self._adapt_learning_rate(float(analytic_kl))
+                    metrics["loss"].append(float(loss.detach()))
+                    metrics["policy_loss"].append(float(policy_loss.detach()))
+                    metrics["value_loss"].append(float(value_loss.detach()))
+                    metrics["entropy"].append(float(mean_entropy.detach()))
+                    metrics["approx_kl"].append(float(approximate_kl))
+                    metrics["analytic_kl"].append(float(analytic_kl))
+                    metrics["clip_fraction"].append(float(clip_fraction))
+                    self.optimizer.zero_grad(set_to_none=True)
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(
+                        self.policy.parameters(), self.config.ppo.max_grad_norm
+                    )
+                    self.optimizer.step()
+                    optimizer_steps += 1
         self.updates += 1
         summary = {
             key: float(np.mean(values)) for key, values in metrics.items() if values

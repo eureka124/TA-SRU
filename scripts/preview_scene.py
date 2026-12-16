@@ -19,6 +19,13 @@ from ta_sru.envs.maze import build_map_pools
 from ta_sru.envs.primitives import Disc, footprint_distance
 
 
+def _range_pair(text: str) -> tuple[float, float]:
+    parts = [float(item) for item in text.split(",")]
+    if len(parts) != 2:
+        raise argparse.ArgumentTypeError("需要 min,max 两个逗号分隔的数值")
+    return (parts[0], parts[1])
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scene-type", choices=SCENE_TYPES, default="obstacles")
@@ -40,6 +47,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--u-shape-arm-thickness", type=float, default=None)
     parser.add_argument("--u-shape-count", type=int, default=None)
     parser.add_argument("--u-shape-opening", type=float, default=None)
+    parser.add_argument("--u-shape-opening-range", type=_range_pair, default=None)
+    parser.add_argument("--u-shape-arm-length-range", type=_range_pair, default=None)
+    parser.add_argument("--u-shape-arm-thickness-range", type=_range_pair, default=None)
     parser.add_argument("--u-shape-yaw-jitter", type=float, default=None,
                         help="每个 U 形障碍的随机旋转幅度（度）")
     parser.add_argument("--u-shape-arm-angle-jitter", type=float, default=None,
@@ -71,6 +81,12 @@ def build_config(args: argparse.Namespace) -> EnvConfig:
         values["u_shape_count"] = args.u_shape_count
     if args.u_shape_opening is not None:
         values["u_shape_opening"] = args.u_shape_opening
+    if args.u_shape_opening_range is not None:
+        values["u_shape_opening_range"] = args.u_shape_opening_range
+    if args.u_shape_arm_length_range is not None:
+        values["u_shape_arm_length_range"] = args.u_shape_arm_length_range
+    if args.u_shape_arm_thickness_range is not None:
+        values["u_shape_arm_thickness_range"] = args.u_shape_arm_thickness_range
     if args.u_shape_yaw_jitter is not None:
         values["u_shape_yaw_jitter_deg"] = args.u_shape_yaw_jitter
     if args.u_shape_arm_angle_jitter is not None:

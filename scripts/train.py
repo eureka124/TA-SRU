@@ -35,6 +35,14 @@ def _triple(text: str) -> tuple[float, float, float]:
     return (parts[0], parts[1], parts[2])
 
 
+def _range_pair(text: str) -> tuple[float, float]:
+    """解析逗号分隔的 (min, max) 区间，例如 ``2.4,10.0``。"""
+    parts = [float(item) for item in text.split(",")]
+    if len(parts) != 2:
+        raise argparse.ArgumentTypeError("需要 min,max 两个逗号分隔的数值")
+    return (parts[0], parts[1])
+
+
 def parse_args() -> argparse.Namespace:
     from isaaclab.app import AppLauncher
 
@@ -148,6 +156,24 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="U 形每条臂相对中间墙体的随机偏转幅度（度，± 均匀分布）；0 表示严格垂直",
     )
+    parser.add_argument(
+        "--u-shape-opening-range",
+        type=_range_pair,
+        default=None,
+        help="U 形开口宽度随机化区间 min,max（米，如 2.4,10.0）；省略时使用固定 --u-shape-opening",
+    )
+    parser.add_argument(
+        "--u-shape-arm-length-range",
+        type=_range_pair,
+        default=None,
+        help="U 形臂长随机化区间 min,max（米，如 1.5,4.5）；省略时使用固定 --u-shape-arm-length",
+    )
+    parser.add_argument(
+        "--u-shape-arm-thickness-range",
+        type=_range_pair,
+        default=None,
+        help="U 形臂厚随机化区间 min,max（米，如 0.2,0.5）；省略时使用固定 --u-shape-arm-thickness",
+    )
     parser.add_argument("--toa-cache-dir", default=None)
     parser.add_argument(
         "--toa-progress-weight",
@@ -190,6 +216,39 @@ def parse_args() -> argparse.Namespace:
         type=_triple,
         default=None,
         help="动作上界 vx,vy,yaw（逗号分隔），用于部署限幅训练",
+    )
+    parser.add_argument(
+        "--toa-crop-size",
+        type=int,
+        default=None,
+        help="Critic 局部 TOA 栅格边长（默认 16，可增大至 32 扩大视野与分辨率）",
+    )
+    parser.add_argument(
+        "--toa-crop-spacing",
+        type=float,
+        default=None,
+        help="Critic 局部 TOA 相邻采样点间距（米，默认 0.15；如 0.40 对应 16×16 的 6.4m 视野）",
+    )
+    parser.add_argument(
+        "--d455-noise",
+        action="store_true",
+        help="开启 RealSense D455 风格深度退化预设（保持量程不变，加 z^2 高斯噪声、边缘空洞、块状空洞与左盲区）",
+    )
+    parser.add_argument("--depth-noise-std-base", type=float, default=None)
+    parser.add_argument("--depth-noise-std-quad", type=float, default=None)
+    parser.add_argument("--depth-edge-dropout-prob", type=float, default=None)
+    parser.add_argument("--depth-edge-threshold", type=float, default=None)
+    parser.add_argument("--depth-patch-dropout-prob", type=float, default=None)
+    parser.add_argument("--depth-left-blind-cols", type=int, default=None)
+    parser.add_argument(
+        "--symmetric-critic",
+        action="store_true",
+        help="使用与 Actor 结构完全相同的对称 Critic（tutorial_cnn_sym_v1，不读取特权 TOA/标量）",
+    )
+    parser.add_argument(
+        "--pure-privileged-critic",
+        action="store_true",
+        help="使用纯特权 Critic（tutorial_priv_v3：移除深度图 CNN，仅编码机体状态 + 保空间分辨率 TOA + 特权标量）",
     )
     parser.add_argument(
         "--debug",
@@ -344,6 +403,7 @@ def main() -> None:
         from ta_sru.algorithms import RecurrentPPO
         from ta_sru.config import NetworkConfig, PPOConfig, TrainConfig
         from ta_sru.envs import IsaacLabWrapper, NavigationEnv, make_isaac_env_cfg
+        from ta_sru.envs.depth import D455_DEPTH_NOISE_PRESET
 
         fields = (
             "seed",
@@ -361,12 +421,17 @@ def main() -> None:
             "u_shape_arm_length",
             "u_shape_arm_thickness",
             "u_shape_opening",
+            "u_shape_opening_range",
+            "u_shape_arm_length_range",
+            "u_shape_arm_thickness_range",
             "u_shape_arm_angle_jitter_deg",
             "u_shape_yaw_jitter_deg",
             "obstacle_min_separation",
             "action_low",
             "action_high",
             "toa_resolution",
+            "toa_crop_size",
+            "toa_crop_spacing",
             "episode_seconds",
             "safety_margin",
             "spawn_margin",
@@ -379,8 +444,18 @@ def main() -> None:
             "actuator_lag_max",
             "actuator_gain_min",
             "actuator_gain_max",
+            "depth_noise_std_base",
+            "depth_noise_std_quad",
+            "depth_edge_dropout_prob",
+            "depth_edge_threshold",
+            "depth_patch_dropout_prob",
+            "depth_left_blind_cols",
         )
         overrides = {field: getattr(args, field) for field in fields}
+        if args.d455_noise:
+            for key, preset_value in D455_DEPTH_NOISE_PRESET.items():
+                if overrides.get(key) is None:
+                    overrides[key] = preset_value
         overrides.update(
             num_envs=args.num_envs,
             debug=args.debug,
@@ -401,11 +476,41 @@ def main() -> None:
             if args.checkpoint_dir is None
             else Path(args.checkpoint_dir) / run_name
         )
+        if args.symmetric_critic and args.pure_privileged_critic:
+            raise ValueError("--symmetric-critic 与 --pure-privileged-critic 不能同时指定")
+        if saved:
+            network_config = NetworkConfig.from_checkpoint(saved["network"])
+            if (
+                args.symmetric_critic
+                and network_config.architecture != "tutorial_cnn_sym_v1"
+            ):
+                raise ValueError("恢复训练时不能将非对称 Critic 切换为 --symmetric-critic")
+            if (
+                args.pure_privileged_critic
+                and network_config.architecture != "tutorial_priv_v3"
+            ):
+                raise ValueError(
+                    "恢复训练时不能将 Critic 结构切换为 --pure-privileged-critic"
+                )
+        elif args.symmetric_critic:
+            default_actor_hidden = NetworkConfig().actor_hidden_sizes
+            network_config = NetworkConfig(
+                architecture="tutorial_cnn_sym_v1",
+                recurrent_type=args.recurrent_type,
+                critic_hidden_sizes=default_actor_hidden,
+            )
+        elif args.pure_privileged_critic:
+            default_actor_hidden = NetworkConfig().actor_hidden_sizes
+            network_config = NetworkConfig(
+                architecture="tutorial_priv_v3",
+                recurrent_type=args.recurrent_type,
+                critic_hidden_sizes=default_actor_hidden,
+            )
+        else:
+            network_config = NetworkConfig(recurrent_type=args.recurrent_type)
         config = TrainConfig(
             env=task_config,
-            network=NetworkConfig.from_checkpoint(saved["network"])
-            if saved
-            else NetworkConfig(recurrent_type=args.recurrent_type),
+            network=network_config,
             algorithm=algorithm,
             ppo=PPOConfig(
                 rollout_steps=args.rollout_steps,

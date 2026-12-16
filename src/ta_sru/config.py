@@ -23,7 +23,7 @@ def normalize_recurrent_type(value: str) -> str:
 class EnvConfig:
     """无人机导航环境配置。"""
 
-    # 并行运行的向量化环境数量。会被play.sh中的 --num-envs 参数覆盖。
+    # 并行运行的向量化环境数量，可由命令行 --num-envs 覆盖。
     num_envs: int = 4
     # 地图、回合采样、NumPy 与 PyTorch 共用的随机种子。
     seed: int = 123
@@ -31,9 +31,9 @@ class EnvConfig:
     debug: bool = False
     # 调试文件的保存目录；为 None 时使用默认的 debug 目录。
     debug_output_dir: str | None = None
-    # 单次物理仿真的时间步长，单位为秒。
+    # 单次物理仿真的时间步长，单位为秒（默认 128 Hz）。
     physics_dt: float = 1.0 / 128.0
-    # 每次策略决策之间执行的物理仿真步数。
+    # 每次策略决策之间执行的物理仿真步数（默认 32 步，策略频率 4 Hz）。
     control_decimation: int = 32
     # 单个回合允许持续的仿真时长，单位为秒。
     episode_seconds: float = 160.0
@@ -58,6 +58,10 @@ class EnvConfig:
     u_shape_arm_length: float = 3.0
     u_shape_arm_thickness: float = 0.3
     u_shape_opening: float = 2.4
+    # 可选的 U 形尺寸随机化区间（min, max，米）；为 None 时使用上方固定尺寸，保持 v5 行为不变。
+    u_shape_opening_range: tuple[float, float] | None = None
+    u_shape_arm_length_range: tuple[float, float] | None = None
+    u_shape_arm_thickness_range: tuple[float, float] | None = None
     # 每条臂相对中间墙体法向的随机偏转幅度（度，均匀分布 ±该值）。
     # 取值 0 时臂严格垂直；达到 90 度时臂会折回开口内，因此限制在 [0, 90)。
     u_shape_arm_angle_jitter_deg: float = 20.0
@@ -76,9 +80,9 @@ class EnvConfig:
     evaluation_episodes_per_map: int = 0
     toa_cache_dir: str | None = ".cache/dfs_toa"
 
-    # 输入网络的下采样深度图高度，单位为像素。编码器输出特征图高度为 ceil(该值/8)。
+    # 输入网络的下采样深度图高度，单位为像素。tutorial CNN 要求高宽至少为 6，随后自适应池化到 2×3。
     depth_height: int = 48
-    # 输入网络的下采样深度图宽度，单位为像素。编码器输出特征图宽度为 ceil(该值/8)。
+    # 输入网络的下采样深度图宽度，单位为像素。tutorial CNN 要求高宽至少为 6，随后自适应池化到 2×3。
     depth_width: int = 64
     # 深度观测的有效量程下限，单位为米；更近的读数视为无效并置 0。
     depth_min_distance: float = 0.25
@@ -86,6 +90,15 @@ class EnvConfig:
     depth_max_distance: float = 10.0
     # NaN／无穷等异常读数的替换值，单位为米；必须大于上限才能保证被置 0。
     depth_invalid_distance: float = 50.0
+    # RealSense D455 风格深度退化参数（默认全 0，关闭退化；均在下采样后的米制深度图上施加）。
+    depth_noise_std_base: float = 0.0
+    depth_noise_std_quad: float = 0.0
+    depth_edge_dropout_prob: float = 0.0
+    depth_edge_threshold: float = 0.6
+    depth_patch_dropout_prob: float = 0.0
+    depth_left_blind_cols: int = 0
+    # 机体坐标系下目标相对位置观测（x, y）的截断上限，单位为米。
+    relative_goal_clip: float = 20.0
 
     # 期望 TOA 栅格间距，实际间距由地图范围推导。
     toa_resolution: float = 0.1
@@ -100,16 +113,16 @@ class EnvConfig:
     # None 使用全体静态地图的可通行最大值；评估与恢复沿用训练量程。
     toa_normalization_max: float | None = None
 
-    # 动作三个分量的下界，依次为前向速度、侧向速度和偏航角速度。
-    action_low: tuple[float, float, float] = (-0.5, -2.5, -1.0471975511965976)
-    # 动作三个分量的上界，依次为前向速度、侧向速度和偏航角速度。
-    action_high: tuple[float, float, float] = (10.0, 2.5, 1.0471975511965976)
+    # 动作三个分量的下界，依次为机体系前向速度（m/s）、侧向速度（m/s）和偏航角速度（rad/s）。
+    action_low: tuple[float, float, float] = (0.0, -2.0, -1.0471975511965976)
+    # 动作三个分量的上界，依次为机体系前向速度（m/s）、侧向速度（m/s）和偏航角速度（rad/s）。
+    action_high: tuple[float, float, float] = (2.0, 2.0, 1.0471975511965976)
 
-    # 执行器一阶滞后与增益误差（sim-to-sim 域随机化）：
-    # 每回合采样 tau ~ U[lag_min, lag_max]，推力/力矩按 dt/(tau+dt) 一阶跟随；
-    # 增益 k ~ U[gain_min, gain_max] 乘在期望 wrench 上。默认关闭。
-    # 低层控制器：lee = 本地 Lee 控制器；px4 = rlPx4Controller 的 PX4 串级。
+    # 低层控制器：lee = 本地 Lee 控制器（当前使用）；px4 = rlPx4Controller 的 PX4 串级（目前不用，仅保留接入）。
     controller_type: str = "lee"
+    # 执行器一阶滞后与增益误差（sim-to-sim 域随机化）：
+    # 每回合采样 tau ~ U[lag_min, lag_max]、增益 k ~ U[gain_min, gain_max]，
+    # 仅对总推力（wrench[:, 0]）施加增益并按 dt/(tau+dt) 一阶跟随，力矩保持即时；默认关闭。
     actuator_lag_min: float = 0.0
     actuator_lag_max: float = 0.0
     actuator_gain_min: float = 1.0
@@ -120,8 +133,7 @@ class EnvConfig:
     goal_velocity_weight: float = 0.0
     # 按本回合起点 TOA 归一化后的进度奖励权重。
     toa_progress_weight: float = 5.0
-    # 相邻策略步动作变化量惩罚的权重。
-    # 与 31ace09 之前 0.01 全局缩放后的等效值一致：旧代码是 0.01×(-0.1)。
+    # 相邻策略步动作变化量（L2 范数）惩罚的权重。
     action_smoothness_weight: float = -0.01
     # 接触力归一化惩罚的权重。
     contact_force_weight: float = -1.0
@@ -187,6 +199,7 @@ class EnvConfig:
             "depth_min_distance",
             "depth_max_distance",
             "depth_invalid_distance",
+            "relative_goal_clip",
             "goal_threshold",
             "collision_force_threshold",
         ):
@@ -195,6 +208,18 @@ class EnvConfig:
                 raise ValueError(f"{name} 必须为有限正数")
         if not 0.0 < self.depth_min_distance < self.depth_max_distance < self.depth_invalid_distance:
             raise ValueError("深度量程必须满足 0 < depth_min_distance < depth_max_distance < depth_invalid_distance")
+        for name in ("depth_noise_std_base", "depth_noise_std_quad"):
+            value = getattr(self, name)
+            if not isfinite(value) or value < 0.0:
+                raise ValueError(f"{name} 必须为有限非负数")
+        if not isfinite(self.depth_edge_threshold) or self.depth_edge_threshold <= 0.0:
+            raise ValueError("depth_edge_threshold 必须为有限正数")
+        for name in ("depth_edge_dropout_prob", "depth_patch_dropout_prob"):
+            value = getattr(self, name)
+            if not isfinite(value) or not 0.0 <= value <= 1.0:
+                raise ValueError(f"{name} 必须位于 [0, 1]")
+        if self.depth_left_blind_cols < 0 or self.depth_left_blind_cols >= self.depth_width:
+            raise ValueError("depth_left_blind_cols 必须位于 [0, depth_width)")
         for name in ("safety_margin", "spawn_margin", "obstacle_min_separation"):
             if not isfinite(getattr(self, name)) or getattr(self, name) < 0:
                 raise ValueError(f"{name} 必须为有限非负数")
@@ -204,6 +229,19 @@ class EnvConfig:
             raise ValueError("u_shape_yaw_jitter_deg 不能为负")
         if not 0.0 <= self.u_shape_arm_angle_jitter_deg < 90.0:
             raise ValueError("u_shape_arm_angle_jitter_deg 必须位于 [0, 90)")
+        for range_name in (
+            "u_shape_opening_range",
+            "u_shape_arm_length_range",
+            "u_shape_arm_thickness_range",
+        ):
+            bounds = getattr(self, range_name)
+            if bounds is None:
+                continue
+            if len(bounds) != 2:
+                raise ValueError(f"{range_name} 必须是 (min, max) 二元组")
+            low, high = bounds
+            if not (isfinite(low) and isfinite(high) and 0.0 < low <= high):
+                raise ValueError(f"{range_name} 必须满足 0 < min <= max")
         if self.cylinder_count < 0 or self.u_shape_count < 0:
             raise ValueError("障碍物数量不能为负数")
         if self.maze_size < 5 or self.maze_size % 2 == 0:
@@ -218,8 +256,8 @@ class EnvConfig:
             raise ValueError("场景栅格宽度不足以容纳无人机及出生余量")
         if self.map_split not in ("train", "eval") or self.evaluation_episodes_per_map < 0:
             raise ValueError("地图池或评估配额不合法")
-        if self.toa_crop_size != 16:
-            raise ValueError("Critic TOA 输入必须保持 16×16")
+        if self.toa_crop_size < 8:
+            raise ValueError("Critic TOA 裁剪边长至少为 8")
         if self.toa_safe_distance <= 0.0 or not 0.0 < self.toa_slow_speed <= 1.0:
             raise ValueError("TOA 安全距离必须为正，慢速比例必须位于 (0, 1]")
         if self.toa_normalization_max is not None and not (0.0 < self.toa_normalization_max < float("inf")):
@@ -234,12 +272,26 @@ class EnvConfig:
             raise ValueError("每个动作下界都必须小于上界")
 
 
+SUPPORTED_ARCHITECTURES = (
+    "tutorial_cnn_v1",
+    "tutorial_cnn_v2",
+    "tutorial_cnn_sym_v1",
+    "tutorial_priv_v3",
+)
+
+
 @dataclass
 class NetworkConfig:
-    """非对称 Actor–Critic 网络配置。"""
+    """Actor–Critic 网络配置（支持非对称特权 Critic 与结构对称 Critic）。"""
 
     # 标记当前结构，避免把旧 RegNet checkpoint 当成可训练小 CNN 静默恢复。
-    architecture: str = "tutorial_cnn_v1"
+    # tutorial_cnn_v1：原非对称 Critic（深度图 + 机体状态 + 16×16 局部 TOA 相加融合）；
+    # tutorial_cnn_v2：非对称 Critic 新增 8 维特权标量 critic_state 及拼接融合层；
+    # tutorial_cnn_sym_v1：网络对称 Critic，编码器与 MLP 结构与 Actor 完全一致，
+    # 不接收任何特权观测（critic_toa / critic_state）；
+    # tutorial_priv_v3：纯特权 Critic（移除深度图 CNN，仅读取 robot_state + 保空间分辨率
+    # 局部 TOA CNN + critic_state，完全免疫深度噪声并显著加速训练）。
+    architecture: str = "tutorial_cnn_v2"
     # 深度图、机体状态与 TOA 分支投影后相加，直接作为循环网络输入。
     feature_dim: int = 192
     # 限制每次卷积处理的图像数量，独立于 PPO minibatch 的样本数。
@@ -261,21 +313,29 @@ class NetworkConfig:
 
     @classmethod
     def from_checkpoint(cls, values: dict) -> NetworkConfig:
-        """仅恢复明确记录当前网络结构的 checkpoint。"""
+        """仅恢复明确记录受支持网络结构的 checkpoint。"""
 
-        if values.get("architecture") != "tutorial_cnn_v1":
+        if values.get("architecture") not in SUPPORTED_ARCHITECTURES:
             raise ValueError(
-                "checkpoint 使用旧网络结构；当前已恢复 tutorial 的可训练小 CNN、"
-                "192 维融合特征和独立 Actor/Critic。旧 RegNet 或早期 CNN 权重不能"
-                "直接恢复、评估或导出，请使用对应版本代码或重新训练。"
+                "checkpoint 使用旧网络结构；当前支持 tutorial_cnn_v1 / tutorial_cnn_v2 / "
+                "tutorial_cnn_sym_v1 / tutorial_priv_v3（可训练小 CNN、192 维融合特征和独立 Actor/Critic）。"
+                "旧 RegNet 或早期 CNN 权重不能直接恢复、评估或导出，请使用对应版本代码或重新训练。"
             )
         config = cls(**values)
         config.validate()
         return config
 
     def validate(self) -> None:
-        if self.architecture != "tutorial_cnn_v1":
-            raise ValueError("当前网络只支持 tutorial_cnn_v1 结构")
+        if self.architecture not in SUPPORTED_ARCHITECTURES:
+            choices = ", ".join(SUPPORTED_ARCHITECTURES)
+            raise ValueError(f"当前网络只支持以下结构：{choices}")
+        if (
+            self.architecture == "tutorial_cnn_sym_v1"
+            and tuple(self.critic_hidden_sizes) != tuple(self.actor_hidden_sizes)
+        ):
+            raise ValueError(
+                "tutorial_cnn_sym_v1 要求 critic_hidden_sizes 与 actor_hidden_sizes 完全一致"
+            )
         self.recurrent_type = normalize_recurrent_type(self.recurrent_type)
         if self.recurrent_type not in RECURRENT_TYPES:
             choices = ", ".join(RECURRENT_TYPES)

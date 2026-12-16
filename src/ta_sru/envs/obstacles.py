@@ -57,6 +57,52 @@ def generate_obstacle_field(
     )
 
 
+def _sample_u_shape_specs(
+    config: EnvConfig, rng: np.random.Generator
+) -> list[tuple[float, float, float]]:
+    """采样每个 U 形障碍的 (opening, arm_length, thickness)；全固定时不消耗随机数。"""
+
+    ranges = (
+        config.u_shape_opening_range,
+        config.u_shape_arm_length_range,
+        config.u_shape_arm_thickness_range,
+    )
+    if all(item is None for item in ranges):
+        fixed = (
+            config.u_shape_opening,
+            config.u_shape_arm_length,
+            config.u_shape_arm_thickness,
+        )
+        return [fixed] * config.u_shape_count
+
+    specs: list[tuple[float, float, float]] = []
+    for _ in range(config.u_shape_count):
+        opening = (
+            config.u_shape_opening
+            if config.u_shape_opening_range is None
+            else float(rng.uniform(*config.u_shape_opening_range))
+        )
+        arm_length = (
+            config.u_shape_arm_length
+            if config.u_shape_arm_length_range is None
+            else float(rng.uniform(*config.u_shape_arm_length_range))
+        )
+        thickness = (
+            config.u_shape_arm_thickness
+            if config.u_shape_arm_thickness_range is None
+            else float(rng.uniform(*config.u_shape_arm_thickness_range))
+        )
+        specs.append((opening, arm_length, thickness))
+    # 先摆外接半径最大的 U 形，减少高密度场地中大障碍被先摆小障碍堵死的情况。
+    specs.sort(
+        key=lambda spec: _u_shape_reach(
+            config, opening=spec[0], arm_length=spec[1], thickness=spec[2]
+        ),
+        reverse=True,
+    )
+    return specs
+
+
 def _place_obstacles(
     config: EnvConfig, rng: np.random.Generator, opening_yaw: float
 ) -> list[tuple[Solid, ...]] | None:
@@ -66,8 +112,18 @@ def _place_obstacles(
     separation = config.obstacle_min_separation
     blocking: list[tuple[Solid, ...]] = [_boundary_solids(config)]
     obstacles: list[tuple[Solid, ...]] = []
-    for _ in range(config.u_shape_count):
-        group = _sample_u_shape(config, rng, inner, separation, blocking, opening_yaw)
+    for opening, arm_length, thickness in _sample_u_shape_specs(config, rng):
+        group = _sample_u_shape(
+            config,
+            rng,
+            inner,
+            separation,
+            blocking,
+            opening_yaw,
+            opening=opening,
+            arm_length=arm_length,
+            thickness=thickness,
+        )
         if group is None:
             return None
         obstacles.append(group)
@@ -85,10 +141,16 @@ def _sample_u_shape(
     separation: float,
     blocking: list[tuple[Solid, ...]],
     opening_yaw: float,
+    *,
+    opening: float | None = None,
+    arm_length: float | None = None,
+    thickness: float | None = None,
 ) -> tuple[Solid, ...] | None:
     """使用地图共用朝向采样 U 形障碍，并与其他障碍物保持间距。"""
 
-    reach = _u_shape_reach(config)
+    reach = _u_shape_reach(
+        config, opening=opening, arm_length=arm_length, thickness=thickness
+    )
     limit = inner - separation - reach
     if limit <= 0.0:
         return None
@@ -105,6 +167,9 @@ def _sample_u_shape(
             rng.uniform(-limit, limit),
             yaw,
             arm_angles,
+            opening=opening,
+            arm_length=arm_length,
+            thickness=thickness,
         )
         # 两条臂都向内偏时开口会收窄；保留至少一个最小间距的缝，
         # 避免 U 形自己围成不可进入的封闭口袋。
@@ -209,6 +274,10 @@ def u_shape_solids(
     y: float,
     yaw: float,
     arm_angles: tuple[float, float] = (0.0, 0.0),
+    *,
+    opening: float | None = None,
+    arm_length: float | None = None,
+    thickness: float | None = None,
 ) -> tuple[Solid, ...]:
     """U 形障碍的三块墙：背墙加两条近垂直的臂，开口朝局部 +x 方向。
 
@@ -217,9 +286,10 @@ def u_shape_solids(
     背墙，所以即使偏转 ±20°，墙角也始终交叉重叠、不会漏缝。
     """
 
-    thickness = config.u_shape_arm_thickness
-    wall = config.u_shape_opening + 2.0 * thickness
-    arm_length = config.u_shape_arm_length
+    thickness = config.u_shape_arm_thickness if thickness is None else thickness
+    opening = config.u_shape_opening if opening is None else opening
+    wall = opening + 2.0 * thickness
+    arm_length = config.u_shape_arm_length if arm_length is None else arm_length
     height = config.arena_height
     # 从背墙中面到臂端的总长；多出的半个臂厚用来和背墙重叠成墙角。
     arm_span = arm_length + thickness / 2.0
@@ -271,12 +341,19 @@ def _rotated_box(
     )
 
 
-def _u_shape_reach(config: EnvConfig) -> float:
+def _u_shape_reach(
+    config: EnvConfig,
+    *,
+    opening: float | None = None,
+    arm_length: float | None = None,
+    thickness: float | None = None,
+) -> float:
     """U 形障碍相对标称中心的最大外接圆半径，计入臂端最坏偏转。"""
 
-    thickness = config.u_shape_arm_thickness
-    wall = config.u_shape_opening + 2.0 * thickness
-    arm_length = config.u_shape_arm_length
+    thickness = config.u_shape_arm_thickness if thickness is None else thickness
+    opening = config.u_shape_opening if opening is None else opening
+    wall = opening + 2.0 * thickness
+    arm_length = config.u_shape_arm_length if arm_length is None else arm_length
     jitter = math.radians(config.u_shape_arm_angle_jitter_deg)
     # 臂端最多向外摆 arm_length * sin(jitter)；半个臂厚的旋转余量一并计入。
     half_x = (arm_length + thickness) / 2.0 + 0.5 * thickness * math.sin(jitter)

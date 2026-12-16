@@ -16,6 +16,8 @@ def configure_evaluation(values: dict) -> dict:
     values.pop("contact_penalty_ramp_fraction", None)
     # 兼容仍包含已删除的相机水平视场角字段的旧 checkpoint。
     values.pop("camera_horizontal_fov", None)
+    # 历史 checkpoint 未记录 relative_goal_clip，训练时采用硬编码 ±5 m 截断。
+    values.setdefault("relative_goal_clip", 5.0)
     if values.get("toa_normalization_max") is None:
         raise ValueError("DFS 评估需要 checkpoint 中的训练 TOA 观测量程")
     values.update(

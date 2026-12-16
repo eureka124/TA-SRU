@@ -1,8 +1,8 @@
 """非对称循环 Actor–Critic。
 
 数据边界在这个文件中非常明确：Actor 只能访问深度图特征和 ``robot_state``；
-Critic 还能访问训练时特权信息 ``critic_toa``。这比依靠特征提取器继承关系隐式
-区分输入更容易审计。
+Critic 还能访问训练时特权信息 ``critic_toa`` 与 ``critic_state``。这比依靠特征提取器
+继承关系隐式区分输入更容易审计。
 """
 
 from __future__ import annotations
@@ -140,9 +140,14 @@ class ActorEncoder(nn.Module):
 
 
 class CriticEncoder(nn.Module):
-    """独立的两层深度图、TOA CNN 与机体状态投影。"""
+    """独立的两层深度图、TOA CNN，以及机体状态与特权标量编码器。"""
 
-    def __init__(self, robot_state_size: int, config: NetworkConfig) -> None:
+    def __init__(
+        self,
+        robot_state_size: int,
+        critic_state_size: int,
+        config: NetworkConfig,
+    ) -> None:
         super().__init__()
         self.camera = ImageEncoder(
             (8, 16),
@@ -157,12 +162,116 @@ class CriticEncoder(nn.Module):
             config.cnn_chunk_size,
             config.cnn_gradient_checkpointing,
         )
+        self.use_critic_state = config.architecture == "tutorial_cnn_v2"
+        if self.use_critic_state:
+            self.critic_state = nn.Sequential(
+                nn.Linear(critic_state_size, config.feature_dim),
+                nn.LeakyReLU(),
+                nn.Linear(config.feature_dim, config.feature_dim),
+            )
+            self.fusion = nn.Sequential(
+                nn.LayerNorm(4 * config.feature_dim),
+                nn.Linear(4 * config.feature_dim, config.feature_dim),
+                nn.LeakyReLU(),
+            )
 
     def forward(self, observation: Observation) -> torch.Tensor:
-        return (
-            self.camera(observation["camera"])
-            + self.robot_state(observation["robot_state"].float())
-            + self.toa(observation["critic_toa"])
+        camera_features = self.camera(observation["camera"])
+        robot_features = self.robot_state(observation["robot_state"].float())
+        toa_features = self.toa(observation["critic_toa"])
+        if not self.use_critic_state:
+            return camera_features + robot_features + toa_features
+        privileged_features = self.critic_state(observation["critic_state"].float())
+        return self.fusion(
+            torch.cat(
+                (camera_features, robot_features, toa_features, privileged_features),
+                dim=-1,
+            )
+        )
+
+
+class ToaSpatialEncoder(nn.Module):
+    """保空间分辨率的局部 TOA CNN：保留 4×4 空间栅格几何而非压扁到 2×3。"""
+
+    def __init__(
+        self,
+        output_size: int,
+        chunk_size: int = 128,
+        gradient_checkpointing: bool = True,
+    ) -> None:
+        super().__init__()
+        if chunk_size <= 0:
+            raise ValueError("chunk_size 必须为正数")
+        self.chunk_size = chunk_size
+        self.gradient_checkpointing = gradient_checkpointing
+        self.convolution = nn.Sequential(
+            nn.Conv2d(1, 16, kernel_size=3, stride=2, padding=1),
+            nn.LeakyReLU(),
+            nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1),
+            nn.LeakyReLU(),
+            nn.Conv2d(32, 32, kernel_size=3, stride=1, padding=1),
+            nn.LeakyReLU(),
+            nn.AdaptiveAvgPool2d((4, 4)),
+            nn.Flatten(),
+        )
+        self.projection = nn.Linear(32 * 4 * 4, output_size)
+
+    def _encode(self, image: torch.Tensor) -> torch.Tensor:
+        return self.projection(self.convolution(image))
+
+    def forward(self, image: torch.Tensor) -> torch.Tensor:
+        prefix = image.shape[:-3]
+        flat_image = image.reshape(-1, *image.shape[-3:]).float()
+        chunks = []
+        for chunk in flat_image.split(self.chunk_size):
+            if (
+                self.training
+                and torch.is_grad_enabled()
+                and self.gradient_checkpointing
+            ):
+                encoded = checkpoint(
+                    self._encode, chunk, use_reentrant=False, preserve_rng_state=False
+                )
+            else:
+                encoded = self._encode(chunk)
+            chunks.append(encoded)
+        encoded = torch.cat(chunks, dim=0)
+        return encoded.reshape(*prefix, -1)
+
+
+class PurePrivilegedCriticEncoder(nn.Module):
+    """纯特权 Critic 编码器（tutorial_priv_v3）：移除深度图 CNN，仅编码无噪特权几何与机体状态。"""
+
+    def __init__(
+        self,
+        robot_state_size: int,
+        critic_state_size: int,
+        config: NetworkConfig,
+    ) -> None:
+        super().__init__()
+        self.robot_state = nn.Linear(robot_state_size, config.feature_dim)
+        self.toa = ToaSpatialEncoder(
+            config.feature_dim,
+            config.cnn_chunk_size,
+            config.cnn_gradient_checkpointing,
+        )
+        self.critic_state = nn.Sequential(
+            nn.Linear(critic_state_size, config.feature_dim),
+            nn.LeakyReLU(),
+            nn.Linear(config.feature_dim, config.feature_dim),
+        )
+        self.fusion = nn.Sequential(
+            nn.LayerNorm(3 * config.feature_dim),
+            nn.Linear(3 * config.feature_dim, config.feature_dim),
+            nn.LeakyReLU(),
+        )
+
+    def forward(self, observation: Observation) -> torch.Tensor:
+        robot_features = self.robot_state(observation["robot_state"].float())
+        toa_features = self.toa(observation["critic_toa"])
+        privileged_features = self.critic_state(observation["critic_state"].float())
+        return self.fusion(
+            torch.cat((robot_features, toa_features, privileged_features), dim=-1)
         )
 
 
@@ -170,18 +279,31 @@ class AsymmetricRecurrentActorCritic(nn.Module):
     """使用 tutorial 独立可训练 CNN 的非对称 Actor–Critic。
 
     Actor 与 Critic 各自持有深度图 CNN、状态投影、循环单元和 MLP；
-    Critic 另有 TOA CNN，各分支相加后直接进入循环单元。
+    Critic 另有 TOA CNN 与特权标量分支（tutorial_cnn_v2）。
     """
 
     action_size = 3
     robot_state_size = 8
+    critic_state_size = 8
 
     def __init__(self, config: NetworkConfig) -> None:
         super().__init__()
         config.validate()
         self.config = config
         self.actor_encoder = ActorEncoder(self.robot_state_size, config)
-        self.critic_encoder = CriticEncoder(self.robot_state_size, config)
+        if config.architecture == "tutorial_cnn_sym_v1":
+            # 网络对称 Critic：与 Actor 完全相同的三层深度图 CNN + 状态投影，
+            # 不读取 critic_toa / critic_state，权重仍与 Actor 独立。
+            self.critic_encoder: nn.Module = ActorEncoder(self.robot_state_size, config)
+        elif config.architecture == "tutorial_priv_v3":
+            # 纯特权 Critic：不读取深度图，仅依赖机体状态 + 保空间分辨率 TOA CNN + 特权标量。
+            self.critic_encoder = PurePrivilegedCriticEncoder(
+                self.robot_state_size, self.critic_state_size, config
+            )
+        else:
+            self.critic_encoder = CriticEncoder(
+                self.robot_state_size, self.critic_state_size, config
+            )
         self.actor_recurrent = build_recurrent(
             config.recurrent_type,
             config.feature_dim,

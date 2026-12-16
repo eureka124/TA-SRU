@@ -51,6 +51,8 @@ def main() -> None:
         assert map_xform.GetLocalTransformation() == Gf.Matrix4d(1.0)
         obs, _ = env.reset()
         assert torch.isfinite(obs["policy"]["critic_toa"]).all()
+        assert obs["policy"]["critic_state"].shape == (2, 8)
+        assert torch.isfinite(obs["policy"]["critic_state"]).all()
         assert torch.all(env.episode_start_toa > 0)
         assert torch.allclose(env.previous_toa, env.episode_start_toa)
         for _ in range(3):

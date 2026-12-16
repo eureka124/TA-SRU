@@ -30,6 +30,7 @@ from ta_sru.config import EnvConfig
 from ta_sru.envs.contact import peak_contact_force
 from ta_sru.envs.depth import (
     DEPTH_DOWNSAMPLE,
+    apply_depth_noise,
     downsample_depth,
     mask_invalid_depth,
     sanitize_depth,
@@ -40,7 +41,12 @@ from ta_sru.envs.toa import (
     resolve_toa_normalization_max,
     save_toa_global_maps,
 )
-from ta_sru.envs.toa_sampling import normalized_progress, sample_toa
+from ta_sru.envs.toa_sampling import (
+    CRITIC_STATE_SIZE,
+    compute_critic_privileged_state,
+    normalized_progress,
+    sample_toa,
+)
 from ta_sru.envs.wrench import set_body_wrench
 from ta_sru.evaluation import MapQuotaScheduler
 from ta_sru.models.hummingbird import (
@@ -126,20 +132,25 @@ class NavigationSceneCfg(InteractiveSceneCfg):
 
 @configclass
 class IsaacNavigationEnvCfg(DirectRLEnvCfg):
+    # 以下 decimation、episode_length_s、action_space、observation_space、sim.dt
+    # 及 NavigationSceneCfg 中的传感器周期/历史长度均为占位值；运行时由
+    # make_isaac_env_cfg 按 EnvConfig 重新填写，这里保留默认值只为让直接构造的
+    # 测试配置也能通过校验。
     debug_vis: bool = False
     decimation = 5
     episode_length_s = 40.0
     action_space = gym.spaces.Box(
-        low=np.asarray((-0.1, -0.5, -np.pi / 3), dtype=np.float32),
-        high=np.asarray((2.0, 0.5, np.pi / 3), dtype=np.float32),
+        low=np.asarray((0.0, -2.0, -np.pi / 3), dtype=np.float32),
+        high=np.asarray((2.0, 2.0, np.pi / 3), dtype=np.float32),
         dtype=np.float32,
     )
-    # 占位值；make_isaac_env_cfg 会按 EnvConfig 重新填写，这里的默认值只为让
-    # 直接构造的测试配置也能通过校验。
     observation_space = {  # noqa: RUF012
         "camera": gym.spaces.Box(0.0, 10.0, (1, 48, 64), dtype=np.float32),
         "robot_state": gym.spaces.Box(-np.inf, np.inf, (8,), dtype=np.float32),
         "critic_toa": gym.spaces.Box(-1.0, 1.0, (1, 16, 16), dtype=np.float32),
+        "critic_state": gym.spaces.Box(
+            -2.0, 2.0, (CRITIC_STATE_SIZE,), dtype=np.float32
+        ),
     }
     state_space = 0
     sim = SimulationCfg(dt=1.0 / 120.0, render_interval=decimation)
@@ -191,6 +202,9 @@ def make_isaac_env_cfg(task: EnvConfig, sim_device: str) -> IsaacNavigationEnvCf
         "robot_state": gym.spaces.Box(-np.inf, np.inf, (8,), dtype=np.float32),
         "critic_toa": gym.spaces.Box(
             -1.0, 1.0, (1, task.toa_crop_size, task.toa_crop_size), dtype=np.float32
+        ),
+        "critic_state": gym.spaces.Box(
+            -2.0, 2.0, (CRITIC_STATE_SIZE,), dtype=np.float32
         ),
     }
     # 相机按网络输入的分辨率乘以池化倍数配置，两处必须用同一个常量。
@@ -312,6 +326,7 @@ class NavigationEnv(DirectRLEnv):
         )
         self.task.toa_normalization_max = self.toa_normalization_max
         self.toa_maps = torch.from_numpy(self.toa_bank.values).to(self.device)
+        self.clearance_maps = torch.from_numpy(self.toa_bank.clearances).to(self.device)
         self.pool_origins = torch.from_numpy(self._pool_origins).to(self.device)
         self.target_positions = torch.from_numpy(self.toa_bank.goals).to(self.device)
         if self.task.debug:
@@ -479,7 +494,7 @@ class NavigationEnv(DirectRLEnv):
         )
 
     def _depth_observation(self) -> torch.Tensor:
-        """相机读数 → 米制深度图，量程外与无效读数置 0。"""
+        """相机读数 → 米制深度图，量程外与无效读数置 0，按配置施加传感器退化。"""
 
         depth = self.camera.data.output["distance_to_image_plane"].clone()
         if depth.ndim == 3:
@@ -487,10 +502,21 @@ class NavigationEnv(DirectRLEnv):
         depth = depth.permute(0, 3, 1, 2)
         depth = sanitize_depth(depth, invalid_distance=self.task.depth_invalid_distance)
         depth = downsample_depth(depth)
-        return mask_invalid_depth(
+        depth = mask_invalid_depth(
             depth,
             min_distance=self.task.depth_min_distance,
             max_distance=self.task.depth_max_distance,
+        )
+        return apply_depth_noise(
+            depth,
+            min_distance=self.task.depth_min_distance,
+            max_distance=self.task.depth_max_distance,
+            std_base=self.task.depth_noise_std_base,
+            std_quad=self.task.depth_noise_std_quad,
+            edge_dropout_prob=self.task.depth_edge_dropout_prob,
+            edge_threshold=self.task.depth_edge_threshold,
+            patch_dropout_prob=self.task.depth_patch_dropout_prob,
+            left_blind_cols=self.task.depth_left_blind_cols,
         )
 
     def _sample_toa(self, points_xy: torch.Tensor) -> torch.Tensor:
@@ -534,6 +560,30 @@ class NavigationEnv(DirectRLEnv):
             self.num_envs, 1, self.task.toa_crop_size, self.task.toa_crop_size
         )
 
+    def _critic_state_observation(self, relative_goal_xy: torch.Tensor) -> torch.Tensor:
+        if os.environ.get("TA_SRU_SYMMETRIC_CRITIC") == "1":
+            # 消融实验：对称 Actor-Critic，同步屏蔽所有特权标量输入。
+            return torch.zeros(
+                self.num_envs, CRITIC_STATE_SIZE, device=self.device, dtype=torch.float32
+            )
+        local_position = self.robot.data.root_pos_w[:, :2] - self.map_origins[:, :2]
+        yaw = yaw_from_quaternion(self.robot.data.root_quat_w)
+        return compute_critic_privileged_state(
+            toa_maps=self.toa_maps,
+            toa_map_ids=self.toa_map_ids,
+            clearance_maps=self.clearance_maps,
+            map_ids=self.map_ids,
+            local_position=local_position,
+            yaw=yaw,
+            relative_goal_xy=relative_goal_xy,
+            episode_start_toa=self.episode_start_toa,
+            toa_normalization_max=self.toa_normalization_max,
+            arena_half_extent=self.task.arena_half_extent,
+            toa_safe_distance=self.task.toa_safe_distance,
+            toa_slow_speed=self.task.toa_slow_speed,
+            toa_spacing=self.task.toa_spacing,
+        )
+
     def _get_observations(self) -> dict[str, dict[str, torch.Tensor]]:
         quaternion = self.robot.data.root_quat_w
         relative_goal = rotate_inverse(
@@ -545,7 +595,9 @@ class NavigationEnv(DirectRLEnv):
         )
         robot_state = torch.cat(
             (
-                relative_goal[:, :2].clamp(-5.0, 5.0),
+                relative_goal[:, :2].clamp(
+                    -self.task.relative_goal_clip, self.task.relative_goal_clip
+                ),
                 self.actions,
                 velocity_body[:, :2],
                 angular_velocity_body[:, 2:3],
@@ -557,6 +609,7 @@ class NavigationEnv(DirectRLEnv):
                 "camera": self._depth_observation(),
                 "robot_state": robot_state,
                 "critic_toa": self._critic_toa_observation(),
+                "critic_state": self._critic_state_observation(relative_goal[:, :2]),
             }
         }
 

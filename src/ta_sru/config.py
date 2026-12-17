@@ -277,6 +277,7 @@ SUPPORTED_ARCHITECTURES = (
     "tutorial_cnn_v2",
     "tutorial_cnn_sym_v1",
     "tutorial_priv_v3",
+    "tutorial_priv_v4",
 )
 
 
@@ -290,7 +291,9 @@ class NetworkConfig:
     # tutorial_cnn_sym_v1：网络对称 Critic，编码器与 MLP 结构与 Actor 完全一致，
     # 不接收任何特权观测（critic_toa / critic_state）；
     # tutorial_priv_v3：纯特权 Critic（移除深度图 CNN，仅读取 robot_state + 保空间分辨率
-    # 局部 TOA CNN + critic_state，完全免疫深度噪声并显著加速训练）。
+    # 局部 TOA CNN + critic_state，完全免疫深度噪声并显著加速训练）；
+    # tutorial_priv_v4：在 tutorial_priv_v3 基础上为 ToaSpatialEncoder 输出增加 LayerNorm，
+    # 并配合默认 [256, 256] Critic MLP 消除训练初期 Value Loss 震荡。
     architecture: str = "tutorial_cnn_v2"
     # 深度图、机体状态与 TOA 分支投影后相加，直接作为循环网络输入。
     feature_dim: int = 192
@@ -318,7 +321,8 @@ class NetworkConfig:
         if values.get("architecture") not in SUPPORTED_ARCHITECTURES:
             raise ValueError(
                 "checkpoint 使用旧网络结构；当前支持 tutorial_cnn_v1 / tutorial_cnn_v2 / "
-                "tutorial_cnn_sym_v1 / tutorial_priv_v3（可训练小 CNN、192 维融合特征和独立 Actor/Critic）。"
+                "tutorial_cnn_sym_v1 / tutorial_priv_v3 / tutorial_priv_v4"
+                "（可训练小 CNN、192 维融合特征和独立 Actor/Critic）。"
                 "旧 RegNet 或早期 CNN 权重不能直接恢复、评估或导出，请使用对应版本代码或重新训练。"
             )
         config = cls(**values)

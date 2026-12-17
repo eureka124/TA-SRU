@@ -198,6 +198,7 @@ class ToaSpatialEncoder(nn.Module):
         output_size: int,
         chunk_size: int = 128,
         gradient_checkpointing: bool = True,
+        output_layer_norm: bool = False,
     ) -> None:
         super().__init__()
         if chunk_size <= 0:
@@ -215,9 +216,15 @@ class ToaSpatialEncoder(nn.Module):
             nn.Flatten(),
         )
         self.projection = nn.Linear(32 * 4 * 4, output_size)
+        self.output_norm: nn.Module | None = (
+            nn.LayerNorm(output_size) if output_layer_norm else None
+        )
 
     def _encode(self, image: torch.Tensor) -> torch.Tensor:
-        return self.projection(self.convolution(image))
+        features = self.projection(self.convolution(image))
+        if self.output_norm is not None:
+            features = self.output_norm(features)
+        return features
 
     def forward(self, image: torch.Tensor) -> torch.Tensor:
         prefix = image.shape[:-3]
@@ -240,7 +247,7 @@ class ToaSpatialEncoder(nn.Module):
 
 
 class PurePrivilegedCriticEncoder(nn.Module):
-    """纯特权 Critic 编码器（tutorial_priv_v3）：移除深度图 CNN，仅编码无噪特权几何与机体状态。"""
+    """纯特权 Critic 编码器（tutorial_priv_v3 / v4）：移除深度图 CNN，仅编码无噪特权几何与机体状态。"""
 
     def __init__(
         self,
@@ -254,6 +261,7 @@ class PurePrivilegedCriticEncoder(nn.Module):
             config.feature_dim,
             config.cnn_chunk_size,
             config.cnn_gradient_checkpointing,
+            output_layer_norm=(config.architecture == "tutorial_priv_v4"),
         )
         self.critic_state = nn.Sequential(
             nn.Linear(critic_state_size, config.feature_dim),
@@ -295,7 +303,7 @@ class AsymmetricRecurrentActorCritic(nn.Module):
             # 网络对称 Critic：与 Actor 完全相同的三层深度图 CNN + 状态投影，
             # 不读取 critic_toa / critic_state，权重仍与 Actor 独立。
             self.critic_encoder: nn.Module = ActorEncoder(self.robot_state_size, config)
-        elif config.architecture == "tutorial_priv_v3":
+        elif config.architecture in ("tutorial_priv_v3", "tutorial_priv_v4"):
             # 纯特权 Critic：不读取深度图，仅依赖机体状态 + 保空间分辨率 TOA CNN + 特权标量。
             self.critic_encoder = PurePrivilegedCriticEncoder(
                 self.robot_state_size, self.critic_state_size, config

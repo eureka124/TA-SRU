@@ -248,7 +248,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--pure-privileged-critic",
         action="store_true",
-        help="使用纯特权 Critic（tutorial_priv_v3：移除深度图 CNN，仅编码机体状态 + 保空间分辨率 TOA + 特权标量）",
+        help="使用纯特权 Critic（tutorial_priv_v4：移除深度图 CNN，ToaSpatialEncoder 输出 LayerNorm + [256, 256] Critic MLP）",
     )
     parser.add_argument(
         "--debug",
@@ -487,7 +487,8 @@ def main() -> None:
                 raise ValueError("恢复训练时不能将非对称 Critic 切换为 --symmetric-critic")
             if (
                 args.pure_privileged_critic
-                and network_config.architecture != "tutorial_priv_v3"
+                and network_config.architecture
+                not in ("tutorial_priv_v3", "tutorial_priv_v4")
             ):
                 raise ValueError(
                     "恢复训练时不能将 Critic 结构切换为 --pure-privileged-critic"
@@ -500,11 +501,10 @@ def main() -> None:
                 critic_hidden_sizes=default_actor_hidden,
             )
         elif args.pure_privileged_critic:
-            default_actor_hidden = NetworkConfig().actor_hidden_sizes
+            # 保持与 tutorial_cnn_v2 一致的默认 [256, 256] Critic MLP，配合 LayerNorm 消除初期 VLoss 震荡。
             network_config = NetworkConfig(
-                architecture="tutorial_priv_v3",
+                architecture="tutorial_priv_v4",
                 recurrent_type=args.recurrent_type,
-                critic_hidden_sizes=default_actor_hidden,
             )
         else:
             network_config = NetworkConfig(recurrent_type=args.recurrent_type)

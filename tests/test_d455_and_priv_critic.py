@@ -98,75 +98,91 @@ class D455DepthNoiseTests(unittest.TestCase):
 
 class PurePrivilegedCriticTests(unittest.TestCase):
     def test_camera_invariance_and_variable_toa_crop_sizes(self) -> None:
-        for crop_size in (16, 32):
-            net = NetworkConfig(
-                architecture="tutorial_priv_v3",
-                recurrent_type="none",
-                actor_hidden_sizes=(32, 32),
-                critic_hidden_sizes=(32, 32),
-            )
-            net.validate()
-            model = AsymmetricRecurrentActorCritic(net)
-            self.assertIsInstance(model.critic_encoder, PurePrivilegedCriticEncoder)
-            self.assertFalse(hasattr(model.critic_encoder, "camera"))
+        for arch, expect_norm in (
+            ("tutorial_priv_v3", False),
+            ("tutorial_priv_v4", True),
+        ):
+            for crop_size in (16, 32):
+                net = NetworkConfig(
+                    architecture=arch,
+                    recurrent_type="none",
+                    actor_hidden_sizes=(32, 32),
+                    critic_hidden_sizes=(32, 32),
+                )
+                net.validate()
+                model = AsymmetricRecurrentActorCritic(net)
+                self.assertIsInstance(model.critic_encoder, PurePrivilegedCriticEncoder)
+                self.assertFalse(hasattr(model.critic_encoder, "camera"))
+                if expect_norm:
+                    self.assertIsInstance(
+                        model.critic_encoder.toa.output_norm, torch.nn.LayerNorm
+                    )
+                else:
+                    self.assertIsNone(model.critic_encoder.toa.output_norm)
 
-            obs_clean = {
-                "camera": torch.rand(3, 1, 48, 64),
-                "robot_state": torch.rand(3, 8),
-                "critic_toa": torch.rand(3, 1, crop_size, crop_size) * 2.0 - 1.0,
-                "critic_state": torch.rand(3, 8),
-            }
-            obs_corrupted = {
-                **obs_clean,
-                "camera": torch.full_like(obs_clean["camera"], float("nan")),
-            }
-            state = model.initial_state(3)
-            starts = torch.zeros(3, dtype=torch.bool)
-            v_clean = model.predict_value(obs_clean, state.critic, starts)
-            v_corrupted = model.predict_value(obs_corrupted, state.critic, starts)
-            self.assertTrue(torch.isfinite(v_clean).all())
-            torch.testing.assert_close(v_clean, v_corrupted)
+                obs_clean = {
+                    "camera": torch.rand(3, 1, 48, 64),
+                    "robot_state": torch.rand(3, 8),
+                    "critic_toa": torch.rand(3, 1, crop_size, crop_size) * 2.0 - 1.0,
+                    "critic_state": torch.rand(3, 8),
+                }
+                obs_corrupted = {
+                    **obs_clean,
+                    "camera": torch.full_like(obs_clean["camera"], float("nan")),
+                }
+                state = model.initial_state(3)
+                starts = torch.zeros(3, dtype=torch.bool)
+                v_clean = model.predict_value(obs_clean, state.critic, starts)
+                v_corrupted = model.predict_value(obs_corrupted, state.critic, starts)
+                self.assertTrue(torch.isfinite(v_clean).all())
+                torch.testing.assert_close(v_clean, v_corrupted)
 
-            action, value, log_prob, _ = model.act(obs_clean, state, starts)
-            values, seq_lp, entropy = model.evaluate_sequences(
-                {k: v.unsqueeze(0) for k, v in obs_clean.items()},
-                action.unsqueeze(0),
-                state,
-                starts.unsqueeze(0),
-            )
-            torch.testing.assert_close(seq_lp[0], log_prob)
-            (values.sum() + seq_lp.sum() - entropy.sum()).backward()
-            self.assertIsNotNone(model.critic_encoder.toa.convolution[0].weight.grad)
-            self.assertIsNotNone(model.critic_encoder.critic_state[0].weight.grad)
-            self.assertIsNotNone(model.actor_encoder.camera.convolution[0].weight.grad)
+                action, value, log_prob, _ = model.act(obs_clean, state, starts)
+                values, seq_lp, entropy = model.evaluate_sequences(
+                    {k: v.unsqueeze(0) for k, v in obs_clean.items()},
+                    action.unsqueeze(0),
+                    state,
+                    starts.unsqueeze(0),
+                )
+                torch.testing.assert_close(seq_lp[0], log_prob)
+                (values.sum() + seq_lp.sum() - entropy.sum()).backward()
+                self.assertIsNotNone(model.critic_encoder.toa.convolution[0].weight.grad)
+                self.assertIsNotNone(model.critic_encoder.critic_state[0].weight.grad)
+                self.assertIsNotNone(model.actor_encoder.camera.convolution[0].weight.grad)
 
-    def test_export_actor_supports_tutorial_priv_v3(self) -> None:
-        cfg = TrainConfig(
-            algorithm="ppo",
-            network=NetworkConfig(
-                architecture="tutorial_priv_v3",
-                recurrent_type="none",
-                actor_hidden_sizes=(16,),
-                critic_hidden_sizes=(16,),
-            ),
-        )
-        cfg.validate()
-        model = AsymmetricRecurrentActorCritic(cfg.network)
-        with tempfile.TemporaryDirectory() as tmp:
-            ckpt = Path(tmp) / "model.pt"
-            out = Path(tmp) / "actor.pt"
-            torch.save(
-                {
-                    "action_transform": ACTION_TRANSFORM,
-                    "config": asdict(cfg),
-                    "policy": model.state_dict(),
-                },
-                ckpt,
+    def test_export_actor_supports_tutorial_priv_v3_and_v4(self) -> None:
+        for arch in ("tutorial_priv_v3", "tutorial_priv_v4"):
+            cfg = TrainConfig(
+                algorithm="ppo",
+                network=NetworkConfig(
+                    architecture=arch,
+                    recurrent_type="none",
+                    actor_hidden_sizes=(16,),
+                    critic_hidden_sizes=(16,),
+                ),
             )
-            export_actor(ckpt, out)
-            artifact = torch.load(out, map_location="cpu", weights_only=True)
-            self.assertEqual(artifact["network"]["architecture"], "tutorial_priv_v3")
-            self.assertTrue(all(k.startswith("actor_") or k.startswith("action_mean.") for k in artifact["actor"]))
+            cfg.validate()
+            model = AsymmetricRecurrentActorCritic(cfg.network)
+            with tempfile.TemporaryDirectory() as tmp:
+                ckpt = Path(tmp) / "model.pt"
+                out = Path(tmp) / "actor.pt"
+                torch.save(
+                    {
+                        "action_transform": ACTION_TRANSFORM,
+                        "config": asdict(cfg),
+                        "policy": model.state_dict(),
+                    },
+                    ckpt,
+                )
+                export_actor(ckpt, out)
+                artifact = torch.load(out, map_location="cpu", weights_only=True)
+                self.assertEqual(artifact["network"]["architecture"], arch)
+                self.assertTrue(
+                    all(
+                        k.startswith("actor_") or k.startswith("action_mean.")
+                        for k in artifact["actor"]
+                    )
+                )
 
 
 if __name__ == "__main__":

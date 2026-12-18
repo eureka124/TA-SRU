@@ -26,9 +26,17 @@
   <p id="summary" class="muted"></p>
   <div class="grid">
     <section>
-      <h2>第一视角 · 原始分辨率深度视频</h2>
-      <video id="video" src="depth.mp4" controls preload="auto" playsinline></video>
-      <p id="depthLegend" class="muted"></p>
+      <h2>第一视角 · 原始深度 vs 策略输入深度（含 D455 退化）</h2>
+      <div class="grid" style="gap:12px">
+        <div>
+          <video id="video" src="depth.mp4" controls preload="auto" playsinline></video>
+          <p id="depthLegend" class="muted" style="font-size:13px;margin:6px 0 0"></p>
+        </div>
+        <div id="obsWrap" style="display:none">
+          <video id="videoObs" src="depth_obs.mp4" muted preload="auto" playsinline></video>
+          <p id="depthObsLegend" class="muted" style="font-size:13px;margin:6px 0 0"></p>
+        </div>
+      </div>
       <div class="controls">
         <button id="previous" aria-label="上一帧">上一帧</button>
         <button id="next" aria-label="下一帧">下一帧</button>
@@ -42,7 +50,7 @@
       </table>
       <p class="muted">vx、vy 为机体系速度（m/s）；w 为机体系 Z 轴角速度（rad/s）。执行动作是环境限幅后的速度指令。
         每帧显示该动作执行一个策略步后的相机与状态，首帧对应 t = Δt。</p>
-      <a href="depth.mp4" download>下载视频</a> · <a href="depth_raw.npz" download>原始米制深度 / 状态 NPZ</a> · <a href="telemetry.json" download>回放数据 JSON</a>
+      <a href="depth.mp4" download>下载原始深度视频</a> · <a id="obsDownload" href="depth_obs.mp4" download style="display:none">下载策略输入深度视频</a><span id="obsSep" style="display:none"> · </span><a href="depth_raw.npz" download>双版本米制深度 / 状态 NPZ</a> · <a href="telemetry.json" download>回放数据 JSON</a>
     </section>
     <section>
       <h2>俯视图 · x / y 轨迹</h2>
@@ -63,13 +71,21 @@
     const data = JSON.parse(document.getElementById('playback-data').textContent);
     const samples = data.samples;
     const video = document.getElementById('video');
+    const videoObs = document.getElementById('videoObs');
+    const hasObsVideo = Array.isArray(data.depth_obs_shape) && data.depth_obs_shape.length === 2;
     const scrubber = document.getElementById('scrubber');
     const labels = ['vx (m/s)', 'vy (m/s)', 'w (rad/s)'];
     const reasons = {success: '到达目标', collided: '碰撞', outside: '越界', time_out: '超时', interrupted: '运行结束 / 中断'};
     let current = 0;
     document.getElementById('title').textContent = `环境 ${data.env_id} / 回合 ${data.episode_id} · ${data.maze}`;
     document.getElementById('summary').textContent = `${reasons[data.outcome] || data.outcome} · ${samples.length} 帧 · 策略采样 ${(1 / data.dt).toFixed(2)} Hz`;
-    document.getElementById('depthLegend').textContent = `${data.depth_shape[1]} × ${data.depth_shape[0]} 原始像素，无降采样、无叠加。黑色 = 0 m，白色 = ${data.depth_max} m 或更远 / 无回波。NPZ 保留原始浮点深度。`;
+    document.getElementById('depthLegend').textContent = `原始 ${data.depth_shape[1]} × ${data.depth_shape[0]}（无噪）。黑 = 0 m，白 = ${data.depth_max} m / 无回波。`;
+    if (hasObsVideo) {
+      document.getElementById('obsWrap').style.display = 'block';
+      document.getElementById('obsDownload').style.display = 'inline';
+      document.getElementById('obsSep').style.display = 'inline';
+      document.getElementById('depthObsLegend').textContent = `策略输入 ${data.depth_obs_shape[1]} × ${data.depth_obs_shape[0]}（下采样 + 传感器退化）。黑 = 0 m / 无效 / 空洞与左盲区，白 = ${data.depth_max} m。`;
+    }
     scrubber.max = samples.length - 1;
 
     function context(canvas) {
@@ -159,13 +175,20 @@
     }
 
     function seek(index) {
-      video.pause(); render(index);
+      video.pause(); if (hasObsVideo) videoObs.pause(); render(index);
       // 定位到帧内，避免编码时间戳的舍入使逐帧跳转落在上一帧。
-      video.currentTime = (current + 0.1) * data.dt;
+      const t = (current + 0.1) * data.dt;
+      video.currentTime = t;
+      if (hasObsVideo) videoObs.currentTime = t;
     }
     function sync(time) {
       const index = Math.max(0, Math.min(samples.length - 1, Math.floor(time / data.dt + 1e-5)));
+      if (hasObsVideo && Math.abs(videoObs.currentTime - time) > data.dt * 0.6) videoObs.currentTime = time;
       if (index !== current) render(index);
+    }
+    if (hasObsVideo) {
+      video.addEventListener('play', () => { videoObs.currentTime = video.currentTime; videoObs.playbackRate = video.playbackRate; videoObs.play().catch(() => {}); });
+      video.addEventListener('pause', () => { videoObs.pause(); videoObs.currentTime = video.currentTime; });
     }
     if ('requestVideoFrameCallback' in video) {
       const onFrame = (_, metadata) => { sync(metadata.mediaTime); video.requestVideoFrameCallback(onFrame); };
@@ -174,14 +197,14 @@
       const tick = () => { if (!video.paused) sync(video.currentTime); requestAnimationFrame(tick); }; tick();
     }
     video.addEventListener('seeked', () => sync(video.currentTime));
-    video.addEventListener('ended', () => render(samples.length - 1));
+    video.addEventListener('ended', () => { if (hasObsVideo) videoObs.pause(); render(samples.length - 1); });
     video.addEventListener('error', () => {
       document.getElementById('time').textContent = '无法加载 depth.mp4，请保留回放目录结构并使用支持 H.264 的浏览器。';
     });
     scrubber.addEventListener('input', () => seek(Number(scrubber.value)));
     document.getElementById('previous').onclick = () => seek(current - 1);
     document.getElementById('next').onclick = () => seek(current + 1);
-    document.getElementById('speed').onchange = event => { video.playbackRate = Number(event.target.value); };
+    document.getElementById('speed').onchange = event => { const r = Number(event.target.value); video.playbackRate = r; if (hasObsVideo) videoObs.playbackRate = r; };
     labels.forEach((_, axis) => {
       const canvas = document.getElementById(`chart${axis}`);
       canvas.onclick = event => {

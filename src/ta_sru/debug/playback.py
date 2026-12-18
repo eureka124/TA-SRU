@@ -33,10 +33,18 @@ def depth_to_gray(depth: np.ndarray, max_distance: float) -> np.ndarray:
     return np.rint(np.clip(finite / max_distance, 0, 1) * 255).astype(np.uint8)
 
 
+def depth_obs_to_gray(depth_obs: np.ndarray, max_distance: float) -> np.ndarray:
+    """将策略输入的米制深度图（0 表示无效/超量程/D455 空洞与盲区）映射为灰度视频帧。"""
+
+    finite = np.nan_to_num(depth_obs, nan=0.0, posinf=0.0, neginf=0.0)
+    return np.rint(np.clip(finite / max_distance, 0, 1) * 255).astype(np.uint8)
+
+
 @dataclass
 class _Episode:
     metadata: dict
     depth: list[np.ndarray] = field(default_factory=list)
+    depth_obs: list[np.ndarray] = field(default_factory=list)
     samples: list[dict] = field(default_factory=list)
 
 
@@ -153,6 +161,12 @@ class PlayDebugRecorder:
         depth = _numpy(env.camera.data.output["distance_to_image_plane"])
         if depth.ndim == 4:
             depth = depth[..., 0]
+        depth_obs: np.ndarray | None = None
+        if hasattr(env, "_depth_observation"):
+            obs_tensor = env._depth_observation()
+            depth_obs = _numpy(obs_tensor)
+            if depth_obs.ndim == 4:
+                depth_obs = depth_obs[:, 0]
         quaternion = env.robot.data.root_quat_w
         velocity = rotate_inverse(quaternion, env.robot.data.root_lin_vel_w)
         angular = rotate_inverse(quaternion, env.robot.data.root_ang_vel_w)
@@ -169,6 +183,8 @@ class PlayDebugRecorder:
                 del self.episodes[env_id]
                 continue
             episode.depth.append(depth[env_id].copy())
+            if depth_obs is not None:
+                episode.depth_obs.append(depth_obs[env_id].copy())
             episode.samples.append(
                 {
                     "t": len(episode.depth) * self.dt,
@@ -202,34 +218,9 @@ class PlayDebugRecorder:
             and self.map_counts.get(maze, 0) >= self.max_episodes_per_map
         )
 
-    def _finish(self, env_id: int, reason: str) -> None:
-        episode = self.episodes[env_id]
-        if not episode.samples:
-            del self.episodes[env_id]
-            return
-        metadata = episode.metadata
-        name = f"env_{env_id:03d}_episode_{metadata['episode_id']:05d}"
-        directory = self.output_dir / name
-        directory.mkdir(exist_ok=True)
-        depth = np.stack(episode.depth)
-        # NPZ 保留相机的原始分辨率、米制浮点数以及无效值，视频仅用于观看。
-        np.savez_compressed(
-            directory / "depth_raw.npz",
-            depth_m=depth,
-            time_s=np.asarray([s["t"] for s in episode.samples]),
-            action=np.asarray([s["action"] for s in episode.samples]),
-            applied_action=np.asarray([s["applied"] for s in episode.samples]),
-            state_body=np.asarray([s["actual"] for s in episode.samples]),
-            position_xy=np.asarray([s["xy"] for s in episode.samples]),
-            yaw_rad=np.asarray([s["yaw"] for s in episode.samples]),
-        )
-        metadata.update(
-            outcome=reason, frame_count=len(depth), depth_shape=list(depth.shape[1:])
-        )
-        data = {**metadata, "samples": episode.samples}
-        serialized = json.dumps(data, ensure_ascii=False, allow_nan=False)
-        (directory / "telemetry.json").write_text(serialized, encoding="utf-8")
-        fps = Fraction(1 / self.dt).limit_denominator(1_000_000)
+    def _encode_gray_video(
+        self, gray_frames: np.ndarray, output_path: Path, fps: Fraction
+    ) -> None:
         result = subprocess.run(
             [
                 self.ffmpeg,
@@ -241,7 +232,7 @@ class PlayDebugRecorder:
                 "-pixel_format",
                 "gray",
                 "-video_size",
-                f"{depth.shape[2]}x{depth.shape[1]}",
+                f"{gray_frames.shape[2]}x{gray_frames.shape[1]}",
                 "-framerate",
                 str(fps),
                 "-i",
@@ -259,15 +250,61 @@ class PlayDebugRecorder:
                 "yuv420p",
                 "-movflags",
                 "+faststart",
-                str(directory / "depth.mp4"),
+                str(output_path),
             ],
-            input=depth_to_gray(depth, metadata["depth_max"]).tobytes(),
+            input=gray_frames.tobytes(),
             capture_output=True,
             check=False,
         )
         if result.returncode:
             raise RuntimeError(
-                f"深度视频编码失败：{result.stderr.decode(errors='replace')}"
+                f"深度视频编码失败（{output_path.name}）："
+                f"{result.stderr.decode(errors='replace')}"
+            )
+
+    def _finish(self, env_id: int, reason: str) -> None:
+        episode = self.episodes[env_id]
+        if not episode.samples:
+            del self.episodes[env_id]
+            return
+        metadata = episode.metadata
+        name = f"env_{env_id:03d}_episode_{metadata['episode_id']:05d}"
+        directory = self.output_dir / name
+        directory.mkdir(exist_ok=True)
+        depth = np.stack(episode.depth)
+        depth_obs = np.stack(episode.depth_obs) if episode.depth_obs else None
+        # NPZ 同时保留相机原始分辨率米制深度（depth_m）及策略实际输入的退化深度（depth_obs_m）。
+        npz_payload = {
+            "depth_m": depth,
+            "time_s": np.asarray([s["t"] for s in episode.samples]),
+            "action": np.asarray([s["action"] for s in episode.samples]),
+            "applied_action": np.asarray([s["applied"] for s in episode.samples]),
+            "state_body": np.asarray([s["actual"] for s in episode.samples]),
+            "position_xy": np.asarray([s["xy"] for s in episode.samples]),
+            "yaw_rad": np.asarray([s["yaw"] for s in episode.samples]),
+        }
+        if depth_obs is not None:
+            npz_payload["depth_obs_m"] = depth_obs
+        np.savez_compressed(directory / "depth_raw.npz", **npz_payload)
+        metadata.update(
+            outcome=reason, frame_count=len(depth), depth_shape=list(depth.shape[1:])
+        )
+        if depth_obs is not None:
+            metadata["depth_obs_shape"] = list(depth_obs.shape[1:])
+        data = {**metadata, "samples": episode.samples}
+        serialized = json.dumps(data, ensure_ascii=False, allow_nan=False)
+        (directory / "telemetry.json").write_text(serialized, encoding="utf-8")
+        fps = Fraction(1 / self.dt).limit_denominator(1_000_000)
+        self._encode_gray_video(
+            depth_to_gray(depth, metadata["depth_max"]),
+            directory / "depth.mp4",
+            fps,
+        )
+        if depth_obs is not None:
+            self._encode_gray_video(
+                depth_obs_to_gray(depth_obs, metadata["depth_max"]),
+                directory / "depth_obs.mp4",
+                fps,
             )
         template = Path(__file__).with_name("playback.html").read_text(encoding="utf-8")
         (directory / "index.html").write_text(

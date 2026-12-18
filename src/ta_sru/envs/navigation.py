@@ -254,6 +254,9 @@ class NavigationEnv(DirectRLEnv):
         self.episode_counts = np.full(self.task.num_envs, -1, dtype=np.int64)
         # 仅由评估入口安装记录器，训练时不采集视频或回放数据。
         self.play_debug_recorder = None
+        # 仅在安装调试回放记录器时缓存当前策略步实际送入 Actor 的退化深度图，
+        # 确保回放录制与 Actor 实际观测共享同一次随机噪声采样且对训练零开销。
+        self._cached_depth_obs: torch.Tensor | None = None
         super().__init__(cfg, render_mode=render_mode)
 
         self.parameters = HummingbirdParameters()
@@ -446,6 +449,7 @@ class NavigationEnv(DirectRLEnv):
         self.trajectory_visualizer.visualize(self._trajectory_history[valid])
 
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
+        self._cached_depth_obs = None
         self.previous_actions.copy_(self.actions)
         low = actions.new_tensor(self.task.action_low)
         high = actions.new_tensor(self.task.action_high)
@@ -496,6 +500,8 @@ class NavigationEnv(DirectRLEnv):
     def _depth_observation(self) -> torch.Tensor:
         """相机读数 → 米制深度图，量程外与无效读数置 0，按配置施加传感器退化。"""
 
+        if self.play_debug_recorder is not None and self._cached_depth_obs is not None:
+            return self._cached_depth_obs
         depth = self.camera.data.output["distance_to_image_plane"].clone()
         if depth.ndim == 3:
             depth = depth.unsqueeze(-1)
@@ -507,7 +513,7 @@ class NavigationEnv(DirectRLEnv):
             min_distance=self.task.depth_min_distance,
             max_distance=self.task.depth_max_distance,
         )
-        return apply_depth_noise(
+        depth = apply_depth_noise(
             depth,
             min_distance=self.task.depth_min_distance,
             max_distance=self.task.depth_max_distance,
@@ -518,6 +524,9 @@ class NavigationEnv(DirectRLEnv):
             patch_dropout_prob=self.task.depth_patch_dropout_prob,
             left_blind_cols=self.task.depth_left_blind_cols,
         )
+        if self.play_debug_recorder is not None:
+            self._cached_depth_obs = depth
+        return depth
 
     def _sample_toa(self, points_xy: torch.Tensor) -> torch.Tensor:
         values, _ = sample_toa(
@@ -731,6 +740,7 @@ class NavigationEnv(DirectRLEnv):
         return quaternion
 
     def _reset_idx(self, env_ids: Sequence[int]) -> None:
+        self._cached_depth_obs = None
         env_ids = torch.as_tensor(env_ids, dtype=torch.long, device=self.device)
         super()._reset_idx(env_ids)
         # 动作观测和平滑惩罚的缓存只属于当前回合。

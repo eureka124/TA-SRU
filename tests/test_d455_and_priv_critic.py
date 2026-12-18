@@ -10,6 +10,7 @@ from pathlib import Path
 import torch
 
 from ta_sru.config import EnvConfig, NetworkConfig, TrainConfig
+from ta_sru.debug.playback import PlayDebugRecorder, depth_obs_to_gray
 from ta_sru.envs.depth import D455_DEPTH_NOISE_PRESET, apply_depth_noise
 from ta_sru.export import export_actor
 from ta_sru.models.actor_critic import (
@@ -183,6 +184,65 @@ class PurePrivilegedCriticTests(unittest.TestCase):
                         for k in artifact["actor"]
                     )
                 )
+
+
+class DualDepthPlaybackTests(unittest.TestCase):
+    def test_recorder_saves_both_raw_and_degraded_depth(self) -> None:
+        from types import SimpleNamespace
+        import json
+        import numpy as np
+
+        gray = depth_obs_to_gray(np.array([[0.0, 5.0, 10.0, np.nan]], dtype=np.float32), 10.0)
+        self.assertEqual(gray.tolist(), [[0, 128, 255, 0]])
+
+        maze = SimpleNamespace(solids=lambda: [], content_hash="deadbeef")
+        raw_depth = torch.full((1, 16, 20, 1), 4.0)
+        obs_depth = torch.full((1, 1, 4, 6), 3.5)
+        obs_depth[:, :, :, :2] = 0.0  # 模拟左侧盲区 / 空洞
+
+        fake_env = SimpleNamespace(
+            num_envs=1,
+            task=SimpleNamespace(arena_half_extent=25.0, depth_max_distance=10.0),
+            map_origins=torch.zeros(1, 3),
+            map_ids=torch.zeros(1, dtype=torch.long),
+            map_names=["eval_000"],
+            map_definitions=[maze],
+            goal_positions=torch.tensor([[5.0, 5.0, 1.0]]),
+            goal_ids=torch.zeros(1, dtype=torch.long),
+            episode_start_toa=torch.tensor([10.0]),
+            evaluation_active=torch.tensor([True]),
+            camera=SimpleNamespace(data=SimpleNamespace(output={"distance_to_image_plane": raw_depth})),
+            robot=SimpleNamespace(
+                data=SimpleNamespace(
+                    root_pos_w=torch.tensor([[0.0, 0.0, 1.0]]),
+                    root_quat_w=torch.tensor([[1.0, 0.0, 0.0, 0.0]]),
+                    root_lin_vel_w=torch.zeros(1, 3),
+                    root_ang_vel_w=torch.zeros(1, 3),
+                )
+            ),
+            actions=torch.zeros(1, 3),
+            extras={
+                "success": torch.tensor([True]),
+                "collided": torch.tensor([False]),
+                "outside": torch.tensor([False]),
+                "time_out": torch.tensor([False]),
+            },
+            _depth_observation=lambda: obs_depth,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = PlayDebugRecorder(tmp, 0.25)
+            rec.begin_step(fake_env, torch.zeros(1, 3))
+            rec.capture(fake_env, torch.tensor([True]))
+            ep_dir = rec.output_dir / "env_000_episode_00000"
+            self.assertTrue((ep_dir / "depth.mp4").exists())
+            self.assertTrue((ep_dir / "depth_obs.mp4").exists())
+            npz = np.load(ep_dir / "depth_raw.npz")
+            self.assertEqual(npz["depth_m"].shape, (1, 16, 20))
+            self.assertEqual(npz["depth_obs_m"].shape, (1, 4, 6))
+            self.assertTrue(np.all(npz["depth_obs_m"][:, :, :2] == 0.0))
+            meta = json.loads((ep_dir / "telemetry.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["depth_shape"], [16, 20])
+            self.assertEqual(meta["depth_obs_shape"], [4, 6])
 
 
 if __name__ == "__main__":
